@@ -1,0 +1,19 @@
+livekit-agents>=1.5.7
+livekit-plugins-deepgram>=1.5.7
+livekit-plugins-openai>=1.5.7
+livekit-plugins-cartesia>=1.5.7
+livekit-plugins-elevenlabs>=1.5.7
+livekit-plugins-silero>=1.5.7
+livekit-api>=0.4.0
+python-dotenv
+PyMuPDF>=1.24.0
+redis>=5.0.0
+sqlalchemy>=2.0.0
+asyncpg>=0.29.0
+greenlet
+python-multipart
+fastapi
+uvicorn
+chromadb>=0.5.0          # Base de données vectorielle
+sentence-transformers   # Génération des embeddings sémantiques (all-MiniLM-L6-v2)
+spacy                   # Extraction d'entités (compétences, villes, technos)

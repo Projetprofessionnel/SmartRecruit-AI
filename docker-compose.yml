@@ -1,0 +1,96 @@
+# Orchestration de l'ensemble des services
+# On utilise un réseau 'internal' pour isoler les DBs du monde extérieur
+
+services:
+  # L'agent vocal LiveKit
+  app:
+    build: .
+    container_name: ai-recruiter
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    command: python -m entrypoints.worker start
+    depends_on:
+      - postgres
+      - redis
+    environment:
+      - LIVEKIT_URL=${LIVEKIT_URL}
+      - LIVEKIT_API_KEY=${LIVEKIT_API_KEY}
+      - LIVEKIT_API_SECRET=${LIVEKIT_API_SECRET}
+    networks:
+      - internal
+
+  # Serveur pour les jetons LiveKit et l'interface Web du candidat
+  token-server:
+    build: .
+    container_name: ai-recruiter-token-server
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    command: uvicorn entrypoints.token_server:app --host 0.0.0.0 --port 8001 --reload
+    ports:
+      - "8001:8001"
+    networks:
+      - internal
+
+  # API de consultation pour les RH (données PostgreSQL)
+  api:
+    build: .
+    container_name: ai-recruiter-api
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    command: uvicorn entrypoints.api:app --host 0.0.0.0 --port 8000 --reload
+    ports:
+      - "8000:8000"
+    depends_on:
+      - postgres
+    networks:
+      - internal
+
+  # Stockage persistant des candidats et évaluations
+  postgres:
+    image: postgres:16-alpine
+    container_name: ai-recruiter-postgres
+    environment:
+      POSTGRES_DB: ai_recruiter
+      POSTGRES_USER: admin_penpen
+      POSTGRES_PASSWORD: "K7#pZ9!mQ2_vR4xL"
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./postgres/init:/docker-entrypoint-initdb.d/
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin_penpen -d ai_recruiter"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Cache et mémoire de l'entretien pour la gestion du contexte
+  redis:
+    image: redis:7-alpine
+    container_name: ai-recruiter-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+networks:
+  internal:
+    driver: bridge
+
+volumes:
+  pg_data:
+  redis_data:

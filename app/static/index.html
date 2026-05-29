@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="fr">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI Recruiter Interview</title>
+    <link
+      rel="icon"
+      href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2290%22>🤖</text></svg>"
+    />
+    <style>
+      body {
+        font-family: "Segoe UI", Tahoma, Geneva, Verdana, sans-serif;
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        min-height: 100vh;
+        margin: 0;
+        background-color: #f0f2f5;
+        color: #333;
+      }
+      .container {
+        background-color: #fff;
+        padding: 40px;
+        border-radius: 12px;
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.1);
+        text-align: center;
+        max-width: 500px;
+        width: 90%;
+      }
+      h1 {
+        color: #0056b3;
+        margin-bottom: 25px;
+        font-size: 2em;
+      }
+      .input-group {
+        margin-bottom: 20px;
+        text-align: left;
+      }
+      .input-group label {
+        display: block;
+        margin-bottom: 8px;
+        font-weight: bold;
+        color: #555;
+      }
+      .input-group input[type="text"] {
+        width: calc(100% - 20px);
+        padding: 12px 10px;
+        border: 1px solid #ccc;
+        border-radius: 8px;
+        font-size: 1em;
+      }
+      button {
+        background-color: #007bff;
+        color: white;
+        padding: 14px 25px;
+        border: none;
+        border-radius: 8px;
+        cursor: pointer;
+        font-size: 1.1em;
+        transition: background-color 0.3s ease;
+      }
+      button:hover {
+        background-color: #0056b3;
+      }
+      #status {
+        margin-top: 25px;
+        font-size: 0.95em;
+        color: #666;
+        min-height: 20px;
+      }
+      #error {
+        margin-top: 15px;
+        color: #dc3545;
+        font-weight: bold;
+      }
+      #livekit-video {
+        margin-top: 20px;
+        width: 100%;
+        max-width: 400px;
+        background-color: #000;
+        border-radius: 8px;
+        display: none; /* Hidden until connected */
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Interface principale de l'entretien -->
+    <div class="container">
+      <h1>AI Agent Recruiter</h1>
+      <div class="input-group">
+        <label for="participantName">Votre Nom :</label>
+        <!-- On pré-remplit pour les tests, mais c'est modifiable -->
+        <input
+          type="text"
+          id="participantName"
+          placeholder="Ex: Jean Dupont"
+          value="Candidat Champ"
+        />
+      </div>
+      <div class="input-group">
+        <label for="roomName">Nom de la Salle :</label>
+        <!-- Sert d'identifiant unique pour la session LiveKit -->
+        <input
+          type="text"
+          id="roomName"
+          placeholder="Ex: entretien-python"
+          value="default-room"
+        />
+      </div>
+      <button id="startInterview">Démarrer l'entretien</button>
+      <div id="status"></div>
+      <div id="error"></div>
+      <video id="livekit-video" autoplay playsinline></video>
+    </div>
+
+    <!-- LiveKit Client SDK via CDN -->
+    <script type="module">
+      import {
+        Room,
+        RoomEvent,
+        Track,
+      } from "https://cdn.jsdelivr.net/npm/livekit-client/dist/livekit-client.esm.mjs";
+
+      window.LiveKit = { Room, RoomEvent, Track };
+    </script>
+
+    <script src="script.js?v=3"></script>
+  </body>
+</html>
