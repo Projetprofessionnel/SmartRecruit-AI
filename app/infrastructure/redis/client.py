@@ -14,7 +14,7 @@ import logging
 from redis.asyncio import Redis
 
 # Logger dédié pour suivre facilement les problèmes Redis dans les logs du worker.
-logger = logging.getLogger("recruteur-agent")
+logger = logging.getLogger("smartrecrut-ai-agent")
 
 # Valeur par défaut utilisée si REDIS_URL n'est pas fournie.
 # On suppose que, dans Docker, le service s’appelle "redis" (host resolvable via docker-compose).

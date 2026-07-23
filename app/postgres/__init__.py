@@ -1,1 +1,0 @@
-# Package pour les points d'entrée de l'application

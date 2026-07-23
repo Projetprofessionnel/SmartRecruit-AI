@@ -21,3 +21,8 @@ venv.bak/
 *.crt
 *.bak
 *.backup
+data/chroma_db/
+
+# Modèles NLP/ML entraînés (fichiers volumineux)
+*.pkl
+app/models/saved_models/*.pkl

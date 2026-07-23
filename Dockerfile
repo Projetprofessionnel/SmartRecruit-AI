@@ -27,6 +27,7 @@ COPY . .
 # Pré-télécharger Silero VAD au build (startup plus rapide)
 # Évite que le container télécharge le modèle au premier lancement en prod
 RUN python -c "from livekit.plugins import silero; silero.VAD.load()"
+RUN python -m spacy download fr_core_news_md
 
 # Mode production LiveKit Agents
 CMD ["python", "-m", "entrypoints.worker", "start"]

@@ -1,5 +1,5 @@
 {
-  "name": "ai-recruiter-agent",
+  "name": "smartrecrut-ai-agent",
   "version": "1.0.0",
   "description": "Ce projet est un worker **LiveKit Agent** qui gère un flux vocal (STT → LLM → TTS).  \r Pour le rendre plus robuste et professionnel, nous avons opté pour une architecture multi-services :\r - ajouté **PostgreSQL** (stockage persistant) et **Redis** (mémoire/état/cache) en services Docker distincts,\r - découpé le code Python en modules (STT/LLM/TTS/turn handling/personnalité),\r - préparé une **couche d’évaluation** (pertinence/clarté) pensée pour être “low latency” (non activée pour ne pas casser le comportement existant),\r - durci la gestion des secrets côté repo (ignorer `.env` + fournir `.env.example`).\r - ajouté une personnalisation avancée du recruteur via un `RECRUTEUR_SYSTEM_PROMPT` (identité “Amine”, ton camerounais, structure d’entretien).\r - ajouté une **API REST FastAPI** (port 8000) pour consulter les candidats et les scores d'évaluation.\r - ajouté un **Serveur de Jetons & Interface Web** (port 8001) permettant aux candidats de passer l'entretien directement depuis leur navigateur.\r - renforcé l’ordre de l’introduction côté code : **salutation → présentation de l’identité (Professeur Penpen) → demande au candidat de se présenter**.\r - ajouté une fonctionnalité RAG “Long Context” : injection directe du **CV** et de la **fiche de poste** dans le prompt système.\r   - Priorité : `data/cv.pdf` + `data/job_description.pdf`\r   - Fallback : `data/cv.txt` + `data/job_description.txt`",
   "main": "index.js",
@@ -9,8 +9,5 @@
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "commonjs",
-  "dependencies": {
-    "livekit-client": "^2.18.9"
-  }
+  "type": "commonjs"
 }

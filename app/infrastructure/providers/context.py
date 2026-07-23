@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-logger = logging.getLogger("recruteur-agent")
+logger = logging.getLogger("smartrecrut-ai-agent")
 
 
 @dataclass(frozen=True)
@@ -115,6 +115,38 @@ def _load_best_source(
     return ""
 
 
+def _scan_directory_files(directory: str, extensions: set[str]) -> list[Path]:
+    """Liste les fichiers d'un dossier correspondant aux extensions données."""
+    scan_dir = Path(directory)
+    if not scan_dir.exists() or not scan_dir.is_dir():
+        return []
+    result: list[Path] = []
+    try:
+        for entry in sorted(scan_dir.iterdir()):
+            if entry.is_file() and entry.suffix.lower() in extensions:
+                result.append(entry)
+    except Exception as e:
+        logger.error("Erreur lors du scan de %s : %s", directory, str(e))
+    return result
+
+
+def _load_first_file(files: list[Path]) -> str:
+    """Charge le texte du premier fichier trouvé dans la liste (PDF prioritaire)."""
+    # Essayer d'abord les PDFs
+    for f in files:
+        if f.suffix.lower() == ".pdf":
+            text = _safe_read_pdf_text(f)
+            if text:
+                return text
+    # Fallback sur les TXTs
+    for f in files:
+        if f.suffix.lower() == ".txt":
+            text = _safe_read_text(f)
+            if text:
+                return _normalize_text(text)
+    return ""
+
+
 def load_interview_context(
     *,
     data_dir: str = "data",
@@ -127,8 +159,9 @@ def load_interview_context(
     Charge le CV et la fiche de poste pour enrichir le prompt système.
 
     Priorité :
-    1) data/cv.pdf + data/job_description.pdf
-    2) fallback data/cv.txt + data/job_description.txt
+    1) data/cvs/ (tous les PDFs/TXTs, prend le premier trouvé)
+    2) Fallback data/cv.pdf + data/job_description.pdf
+    3) Fallback data/cv.txt + data/job_description.txt
 
     Chemins (Docker) :
     - dans le conteneur, le working dir est /app
@@ -141,17 +174,33 @@ def load_interview_context(
     # si data_dir est relatif
     base_dir = Path(data_dir)
     if not base_dir.is_absolute():
-        # On suppose que l'on tourne depuis la racine du projet (cas Docker standard)
         base_dir = Path.cwd() / data_dir
 
     logger.debug("Recherche des documents RAG dans: %s", base_dir.absolute())
 
-    cv_pdf_path = base_dir / cv_pdf_filename
-    cv_txt_path = base_dir / cv_txt_filename
-    jd_pdf_path = base_dir / job_description_pdf_filename
-    jd_txt_path = base_dir / job_description_txt_filename
+    # 1) Scan du dossier data/cvs/ (tous les PDFs/TXTs)
+    cvs_dir = base_dir / "cvs"
+    cv_files = _scan_directory_files(str(cvs_dir), {".pdf", ".txt"})
+    cv_text = _load_first_file(cv_files)
 
-    cv_text = _load_best_source(pdf_path=cv_pdf_path, txt_path=cv_txt_path)
-    job_description_text = _load_best_source(pdf_path=jd_pdf_path, txt_path=jd_txt_path)
+    # 2) Scan du dossier data/job_description/ (tous les PDFs/TXTs)
+    jd_dir = base_dir / "job_description"
+    jd_files = _scan_directory_files(str(jd_dir), {".txt", ".pdf", ".md"})
+    job_description_text = _load_first_file(jd_files)
+
+    # 3) Fallback : fichiers fixes à la racine data/
+    if not cv_text:
+        cv_pdf_path = base_dir / cv_pdf_filename
+        cv_txt_path = base_dir / cv_txt_filename
+        cv_text = _load_best_source(pdf_path=cv_pdf_path, txt_path=cv_txt_path)
+        if cv_text:
+            logger.info("RAG CV chargé depuis fallback racine data/")
+
+    if not job_description_text:
+        jd_pdf_path = base_dir / job_description_pdf_filename
+        jd_txt_path = base_dir / job_description_txt_filename
+        job_description_text = _load_best_source(pdf_path=jd_pdf_path, txt_path=jd_txt_path)
+        if job_description_text:
+            logger.info("RAG JD chargé depuis fallback racine data/")
 
     return InterviewContext(cv_text=cv_text, job_description_text=job_description_text)

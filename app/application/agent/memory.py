@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any
 
 # Logger pour suivre les problèmes sans casser le worker.
-logger = logging.getLogger("recruteur-agent")
+logger = logging.getLogger("smartrecrut-ai-agent")
 
 # Préfixe des clés Redis pour isoler proprement les données de mémoire.
 # Exemple de clé complète :

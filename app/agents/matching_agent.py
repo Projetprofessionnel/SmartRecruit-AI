@@ -9,8 +9,9 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 
 from app.config.vector_db import CV_COLLECTION_NAME, get_cv_collection, build_chroma_client
+from app.config.database import get_database
 
-logger = logging.getLogger("recruteur-agent")
+logger = logging.getLogger("smartrecrut-ai-agent")
 
 
 @dataclass(frozen=True)
@@ -72,7 +73,7 @@ async def upsert_cv_embedding(
     client=None,
 ) -> str:
     """
-    Vectorise un CV et l’insère (upsert) dans ChromaDB avec des métadonnées.
+    Vectorise un CV et l'insère (upsert) dans ChromaDB avec des métadonnées.
 
     Retour :
       - l'id Chroma utilisé (string)
@@ -84,7 +85,7 @@ async def upsert_cv_embedding(
 
     embedding = _build_embedding(cv_text)
 
-    # id stable: soit fourni par candidat_id, soit généré
+    # id stable: soit fourni par candidat_id (uuid), soit généré
     chroma_id = str(candidat_id) if candidat_id is not None else str(uuid.uuid4())
 
     metadata = {
@@ -93,11 +94,7 @@ async def upsert_cv_embedding(
         "cv_url": cv_url or "",
     }
 
-    # Chroma attend une liste de vectors
-    # "ids" => list[str]
-    # "documents" optionnel ; on met le texte pour debug/inspection.
     try:
-        # Pour être strict: on upsert via add en utilisant le même id.
         collection.upsert(
             ids=[chroma_id],
             embeddings=[embedding.tolist()],
@@ -111,7 +108,43 @@ async def upsert_cv_embedding(
     return chroma_id
 
 
-async def match_cv_with_jd(
+async def _enrich_from_mongodb(
+    chroma_id: str,
+    chroma_nom: Optional[str],
+    chroma_email: Optional[str],
+    chroma_cv_url: Optional[str],
+) -> tuple[Optional[str], Optional[str], Optional[str], Optional[str]]:
+    """
+    Enrichit les métadonnées ChromaDB avec les données les plus récentes de MongoDB.
+
+    On cherche par uuid (chroma_id) d'abord, puis par email en fallback.
+    Retourne (candidat_oid_str, nom, email).
+    """
+    db = get_database()
+    candidat_oid_str: Optional[str] = None
+    nom = chroma_nom
+    email = chroma_email
+    cv_url = chroma_cv_url
+
+    try:
+        # Cherche par uuid (le chroma_id correspond au champ uuid du candidat)
+        doc = await db.candidats.find_one({"uuid": chroma_id})
+        if doc is None and chroma_email:
+            # Fallback par email
+            doc = await db.candidats.find_one({"email": chroma_email})
+
+        if doc is not None:
+            candidat_oid_str = str(doc["_id"])
+            nom = doc.get("nom") or nom
+            email = doc.get("email") or email
+            cv_url = doc.get("cv_url") or cv_url
+    except Exception as e:
+        logger.warning("MongoDB enrichment skipped for chroma_id=%s: %s", chroma_id, str(e))
+
+    return candidat_oid_str, nom, email, cv_url
+
+
+async def match_job_description(
     jd_text: str,
     *,
     top_k: int = 5,
@@ -120,6 +153,9 @@ async def match_cv_with_jd(
     """
     Vectorise la fiche de poste, interroge ChromaDB et retourne les CV les plus proches
     avec un score de similarité cosinus.
+
+    Contrairement à l'ancienne version, cette fonction enrichit les résultats
+    avec les données les plus récentes depuis MongoDB (Nom, Email, _id).
 
     NB: Chroma renvoie une distance selon sa métrique. Pour garantir le cosinus exact,
     on recalcule un score cosinus à partir des embeddings récupérés si possible.
@@ -131,19 +167,12 @@ async def match_cv_with_jd(
 
     query_embedding = _build_embedding(jd_text)
 
-    # Requête Chroma:
-    # where: aucun filtre pour l’instant
-    # include: metadata/documents/distances
     res = collection.query(
         query_embeddings=[query_embedding.tolist()],
         n_results=top_k,
         include=["metadatas", "documents", "distances", "embeddings"],
     )
 
-    # Chroma structure:
-    # res["ids"][0] => list[str]
-    # res["metadatas"][0] => list[dict]
-    # res["distances"][0] => list[float]
     ids = (res.get("ids") or [[]])[0]
     metadatas = (res.get("metadatas") or [[]])[0]
     embeddings = (res.get("embeddings") or [[]])[0]
@@ -157,17 +186,21 @@ async def match_cv_with_jd(
         if isinstance(cv_emb, list):
             cv_vec = _ensure_numpy_vector(np.array(cv_emb, dtype=np.float32))
             score = _cosine_similarity(query_embedding, cv_vec)
-        else:
-            # fallback: Chroma distance (selon config). On ne fait pas de conversion fiable.
-            # On garde un score à 0 si embeddings indisponibles.
-            score = 0.0
+
+        # Enrichissement depuis MongoDB
+        candidat_oid_str, nom, email, cv_url = await _enrich_from_mongodb(
+            chroma_id=chroma_id,
+            chroma_nom=_metadata_value(md, "nom"),
+            chroma_email=_metadata_value(md, "email"),
+            chroma_cv_url=_metadata_value(md, "cv_url"),
+        )
 
         out.append(
             MatchedCV(
-                candidat_id=chroma_id,
-                nom=_metadata_value(md, "nom"),
-                email=_metadata_value(md, "email"),
-                cv_url=_metadata_value(md, "cv_url"),
+                candidat_id=candidat_oid_str or chroma_id,  # priorité MongoDB _id
+                nom=nom,
+                email=email,
+                cv_url=cv_url,
                 score_cosinus=float(score),
             )
         )
@@ -175,3 +208,7 @@ async def match_cv_with_jd(
     # Tri sécurité: du plus proche au moins proche
     out.sort(key=lambda x: x.score_cosinus, reverse=True)
     return out
+
+
+# Alias rétrocompatible pour les anciens appelants
+match_cv_with_jd = match_job_description

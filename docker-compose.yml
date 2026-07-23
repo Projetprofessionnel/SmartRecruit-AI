@@ -5,14 +5,14 @@ services:
   # L'agent vocal LiveKit
   app:
     build: .
-    container_name: ai-recruiter
+    container_name: smartrecrut-ai
     volumes:
       - .:/app
     env_file:
       - .env
     command: python -m entrypoints.worker start
     depends_on:
-      - postgres
+      - mongodb
       - redis
     environment:
       - LIVEKIT_URL=${LIVEKIT_URL}
@@ -24,7 +24,7 @@ services:
   # Serveur pour les jetons LiveKit et l'interface Web du candidat
   token-server:
     build: .
-    container_name: ai-recruiter-token-server
+    container_name: smartrecrut-ai-token-server
     volumes:
       - .:/app
     env_file:
@@ -35,10 +35,10 @@ services:
     networks:
       - internal
 
-  # API de consultation pour les RH (données PostgreSQL)
+  # API de consultation pour les RH (données MongoDB)
   api:
     build: .
-    container_name: ai-recruiter-api
+    container_name: smartrecrut-ai-api
     volumes:
       - .:/app
     env_file:
@@ -47,27 +47,25 @@ services:
     ports:
       - "8000:8000"
     depends_on:
-      - postgres
+      - mongodb
     networks:
       - internal
 
   # Stockage persistant des candidats et évaluations
-  postgres:
-    image: postgres:16-alpine
-    container_name: ai-recruiter-postgres
+  mongodb:
+    image: mongo:6.0
+    container_name: smartrecrut-ai-mongodb
     environment:
-      POSTGRES_DB: ai_recruiter
-      POSTGRES_USER: admin_penpen
-      POSTGRES_PASSWORD: "K7#pZ9!mQ2_vR4xL"
+      MONGO_INITDB_ROOT_USERNAME: berbosspenpen_db_user
+      MONGO_INITDB_ROOT_PASSWORD: dISNm4yQNDcYeGpk
     ports:
-      - "5432:5432"
+      - "27017:27017"
     volumes:
-      - pg_data:/var/lib/postgresql/data
-      - ./postgres/init:/docker-entrypoint-initdb.d/
+      - mongo_data:/data/db
     networks:
       - internal
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U admin_penpen -d ai_recruiter"]
+      test: echo 'db.runCommand("ping").ok' | mongosh --quiet
       interval: 10s
       timeout: 5s
       retries: 5
@@ -75,7 +73,7 @@ services:
   # Cache et mémoire de l'entretien pour la gestion du contexte
   redis:
     image: redis:7-alpine
-    container_name: ai-recruiter-redis
+    container_name: smartrecrut-ai-redis
     command: ["redis-server", "--appendonly", "yes"]
     volumes:
       - redis_data:/data
@@ -92,5 +90,5 @@ networks:
     driver: bridge
 
 volumes:
-  pg_data:
+  mongo_data:
   redis_data:
