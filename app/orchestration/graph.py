@@ -35,7 +35,6 @@ from langgraph.graph.state import CompiledStateGraph
 from app.orchestration.state import RecruitmentState
 from app.agents.sourcing_agent import process_pdf_cv, StructuredCV
 from app.agents.matching_agent import upsert_cv_embedding, match_job_description
-from app.evaluation.nlp_evaluator import get_evaluator, EvaluationScores
 from app.config.database import get_database
 from app.config.vector_db import build_chroma_client
 
@@ -58,6 +57,10 @@ def _generate_livekit_token(
 ) -> Optional[str]:
     """
     Génère un jeton JWT LiveKit pour le participant.
+    
+    Inclut un RoomAgentDispatch pour que le worker 'SmartRecruitAI'
+    rejoigne automatiquement la room et commence l'entretien.
+    
     Retourne None si les variables d'environnement LiveKit sont absentes.
     """
     api_key = os.getenv("LIVEKIT_API_KEY")
@@ -85,7 +88,10 @@ def _generate_livekit_token(
             )
         )
         jwt = token.to_jwt()
-        logger.info("Jeton LiveKit généré pour %s dans %s", identity, room_name)
+        logger.info(
+            "Jeton LiveKit généré pour %s dans %s",
+            identity, room_name,
+        )
         return jwt
     except Exception as e:
         logger.error("Échec génération jeton LiveKit : %s", str(e))
@@ -169,16 +175,25 @@ async def node_sourcing(state: RecruitmentState) -> Dict[str, Any]:
         existing = await db.candidats.find_one({"email": email})
 
         if existing is None:
-            result = await db.candidats.insert_one({
+            candidat_doc = {
                 "uuid": str(candidat_uuid),
                 "nom": nom,
                 "email": email,
-                "telephone": None,
+                "telephone": structured.telephone,
                 "cv_url": None,
                 "competences": competences,
+                "profil": structured.profil,
+                "experience_years": structured.experience_years,
+                "diplomes": structured.diplomes,
+                "certifications": structured.certifications,
+                "langues": structured.langues,
+                "centres_interet": structured.centres_interet,
+                "localisation": structured.localisation,
+                "experiences": structured.experiences,
                 "created_at": __import__("datetime").datetime.utcnow(),
                 "evaluations": [],
-            })
+            }
+            result = await db.candidats.insert_one(candidat_doc)
             candidat_oid = str(result.inserted_id)
             logger.info("Candidat créé dans MongoDB : %s (%s)", nom, email)
         else:
@@ -187,22 +202,43 @@ async def node_sourcing(state: RecruitmentState) -> Dict[str, Any]:
             candidat_uuid = uuid.UUID(existing_uuid) if existing_uuid else uuid.uuid4()
             await db.candidats.update_one(
                 {"_id": existing["_id"]},
-                {"$set": {"competences": competences, "uuid": str(candidat_uuid)}},
+                {"$set": {
+                    "nom": nom,
+                    "email": email,
+                    "telephone": structured.telephone,
+                    "competences": competences,
+                    "uuid": str(candidat_uuid),
+                    "profil": structured.profil,
+                    "experience_years": structured.experience_years,
+                    "diplomes": structured.diplomes,
+                    "certifications": structured.certifications,
+                    "langues": structured.langues,
+                    "centres_interet": structured.centres_interet,
+                    "localisation": structured.localisation,
+                    "experiences": structured.experiences,
+                }},
             )
             logger.info("Candidat existant mis à jour : %s (%s)", nom, email)
 
-        # Vectorisation dans ChromaDB
-        await upsert_cv_embedding(
-            cv_text=cv_source,
-            nom=nom,
-            email=email,
-            cv_url=str(candidate_path) if candidate_path.exists() and candidate_path.is_file() else None,
-            candidat_id=candidat_uuid,
-            client=None,
-        )
+        # Vectorisation dans ChromaDB (non-bloquante : si elle échoue, le pipeline continue)
+        try:
+            await upsert_cv_embedding(
+                cv_text=cv_source,
+                nom=nom,
+                email=email,
+                cv_url=str(candidate_path) if candidate_path.exists() and candidate_path.is_file() else None,
+                candidat_id=candidat_uuid,
+                client=None,
+            )
+        except Exception as chroma_err:
+            logger.warning(
+                "ChromaDB upsert échoué (non bloquant) : %s. "
+                "Le matching sémantique sera indisponible.",
+                str(chroma_err),
+            )
 
     except Exception as e:
-        logger.exception("Erreur lors du sourcing MongoDB/ChromaDB")
+        logger.exception("Erreur lors du sourcing MongoDB")
         return {
             **state,
             "error": f"Sourcing failed: {str(e)}",
@@ -228,7 +264,11 @@ async def node_sourcing(state: RecruitmentState) -> Dict[str, Any]:
 async def node_matching(state: RecruitmentState) -> Dict[str, Any]:
     """
     Calcule le score de similarité cosinus entre le CV du candidat
-    et la fiche de poste via ChromaDB / sentence-transformers.
+    et la fiche de poste via sentence-transformers.
+
+    Stratégie (par ordre de priorité) :
+      1. Similarité directe CV_text ↔ JD_text (toujours disponible, fiable)
+      2. ChromaDB match_job_description (enrichi MongoDB + scores des autres CVs)
 
     Seuil de shortlist : matching_score >= 0.60
 
@@ -249,6 +289,22 @@ async def node_matching(state: RecruitmentState) -> Dict[str, Any]:
             "error": "cv_text or job_description is empty.",
         }
 
+    score = 0.0
+
+    # ── Stratégie 1 : similarité directe CV ↔ JD (la plus fiable) ──────
+    try:
+        from app.agents.matching_agent import compute_cosine_similarity
+        score = await asyncio.to_thread(compute_cosine_similarity, cv_text, job_description)
+        logger.info(
+            "Matching direct CV ↔ JD : score=%.4f (len_cv=%d, len_jd=%d)",
+            score,
+            len(cv_text),
+            len(job_description),
+        )
+    except Exception as e:
+        logger.warning("Matching direct échoué : %s. Fallback ChromaDB.", str(e))
+
+    # ── Stratégie 2 : enrichissement ChromaDB (pour shortlist et traçabilité) ──
     try:
         candidates_found = await match_job_description(
             jd_text=job_description,
@@ -259,36 +315,33 @@ async def node_matching(state: RecruitmentState) -> Dict[str, Any]:
         # Cherche le candidat courant dans les résultats
         email = state.get("email", "")
         candidat_id = state.get("candidat_id", "")
-        score = 0.0
+        chroma_score = 0.0
 
         for mc in candidates_found:
-            # Correspondance par email ou par candidat_id
             if (mc.email and mc.email == email) or (mc.candidat_id and mc.candidat_id == candidat_id):
-                score = mc.score_cosinus
-                logger.info(
-                    "Matching trouvé pour %s : score=%.4f",
-                    mc.nom or email,
-                    score,
-                )
+                chroma_score = mc.score_cosinus
                 break
         else:
-            # Fallback : on prend le top score comme approximation
             if candidates_found:
-                score = candidates_found[0].score_cosinus
-                logger.info(
-                    "Matching fallback (top result) : score=%.4f",
-                    score,
-                )
+                chroma_score = candidates_found[0].score_cosinus
+
+        # Si le score direct est plus fiable (non nul) on le garde,
+        # sinon on prend celui de ChromaDB
+        if score == 0.0 and chroma_score > 0.0:
+            score = chroma_score
+            logger.info("Matching ChromaDB fallback : score=%.4f", score)
+        elif score > 0.0 and chroma_score > 0.0:
+            # On moyenne les deux pour lisser (poids 70% direct, 30% ChromaDB)
+            direct_score = score  # sauvegarde pour le log
+            score = round(direct_score * 0.7 + chroma_score * 0.3, 4)
+            logger.info("Matching combiné (direct %.4f × 0.7 + chroma %.4f × 0.3) = %.4f", direct_score, chroma_score, score)
 
     except Exception as e:
-        logger.exception("Erreur lors du matching sémantique")
-        return {
-            **state,
-            "matching_score": 0.0,
-            "is_shortlisted": False,
-            "decision_status": "MATCHED",
-            "error": f"Matching failed: {str(e)}",
-        }
+        logger.warning("Matching ChromaDB échoué (non bloquant) : %s", str(e))
+
+    # ── Aucun score trouvé → 0.0 ──
+    if score == 0.0:
+        logger.warning("Aucun score de matching obtenu (direct + ChromaDB)")
 
     is_shortlisted = score >= 0.60
 
@@ -447,23 +500,24 @@ async def node_reject_candidate(state: RecruitmentState) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Nœud 4 : Évaluation finale ML
+# Nœud 4 : Évaluation finale via RAG Few-Shot
 # ---------------------------------------------------------------------------
 
 async def node_evaluation(state: RecruitmentState) -> Dict[str, Any]:
     """
-    Reçoit la transcription de l'entretien vocal, appelle le module
-    d'évaluation NLP/ML (CustomMLEvaluator) et enregistre le rapport
-    final dans MongoDB.
+    Reçoit la transcription de l'entretien vocal, appelle l'agent d'évaluation
+    RAG Few-Shot (evaluation_agent) et enregistre le rapport final dans MongoDB.
+
+    L'agent utilise ChromaDB pour trouver les 3 cas étalonnés les plus similaires
+    à chaque question, et le LLM évalue la réponse du candidat par comparaison
+    à ces références (Few-Shot prompting).
 
     Écrit dans l'état :
       - evaluation_scores, decision_status = "EVALUATED"
     """
-    logger.info("=== NŒUD EVALUATION ===")
+    logger.info("=== NŒUD EVALUATION (RAG Few-Shot) ===")
 
     transcript = state.get("transcript")
-    candidat_id = state.get("candidat_id", "")
-    nom = state.get("nom", "Candidat")
     email = state.get("email", "")
 
     if not transcript or not transcript.strip():
@@ -474,81 +528,73 @@ async def node_evaluation(state: RecruitmentState) -> Dict[str, Any]:
             "error": "No transcript provided for evaluation.",
         }
 
-    evaluator = get_evaluator()
+    participant_identity = email or "candidat-inconnu"
 
     try:
-        # L'inférence est asynchrone — elle peut être ML ou heuristique
-        result_dict = await evaluator.evaluate_transcript(transcript)
+        from app.agents.evaluation_agent import evaluate_interview
 
-        if not isinstance(result_dict, dict):
-            raise ValueError(f"Unexpected evaluation result type: {type(result_dict)}")
+        eval_id = await evaluate_interview(
+            transcript=transcript,
+            participant_identity=participant_identity,
+        )
 
-        # Extrait les 6 scores
-        scores: Dict[str, float] = {
-            "score_pertinence": float(result_dict.get("score_pertinence", 5.0)),
-            "score_clarte": float(result_dict.get("score_clarte", 5.0)),
-            "score_coherence": float(result_dict.get("score_coherence", 5.0)),
-            "score_maitrise_technique": float(result_dict.get("score_maitrise_technique", 5.0)),
-            "score_soft_skills": float(result_dict.get("score_soft_skills", 5.0)),
-            "score_argumentation": float(result_dict.get("score_argumentation", 5.0)),
-        }
+        if eval_id is None:
+            logger.warning("L'évaluation RAG Few-Shot n'a pas produit d'ID.")
+            return {
+                **state,
+                "evaluation_scores": {
+                    "score_pertinence": 5.0,
+                    "score_clarte": 5.0,
+                    "score_coherence": 5.0,
+                    "score_maitrise_technique": 5.0,
+                    "score_soft_skills": 5.0,
+                    "score_argumentation": 5.0,
+                },
+                "decision_status": "EVALUATED",
+                "error": "Evaluation RAG returned None",
+            }
 
-        forces = result_dict.get("forces", [])
-        faiblesses = result_dict.get("faiblesses", [])
-        synthese = result_dict.get("synthese", "")
-
-        # Persiste l'évaluation dans MongoDB
-        evaluation_doc = {
-            "id": str(uuid.uuid4()),
-            "score_pertinence": scores["score_pertinence"],
-            "score_clarte": scores["score_clarte"],
-            "score_coherence": scores["score_coherence"],
-            "score_maitrise_technique": scores["score_maitrise_technique"],
-            "score_soft_skills": scores["score_soft_skills"],
-            "score_argumentation": scores["score_argumentation"],
-            "commentaires_ia": "",
-            "forces": forces,
-            "faiblesses": faiblesses,
-            "synthese": synthese,
-            "decision": "En attente",
-            "decision_date": None,
-            "decision_commentaire": None,
-            "transcription_complete": transcript,
-            "date_entretien": __import__("datetime").datetime.utcnow(),
-        }
-
-        if candidat_id:
-            try:
-                db = get_database()
-                from bson import ObjectId
-                if ObjectId.is_valid(candidat_id):
-                    await db.candidats.update_one(
-                        {"_id": ObjectId(candidat_id)},
-                        {
-                            "$push": {"evaluations": evaluation_doc},
-                            "$set": {"decision_status": "EVALUATED"},
-                        },
-                    )
-                    logger.info(
-                        "Évaluation persistée pour candidat %s (moyenne=%.2f)",
-                        candidat_id,
-                        sum(scores.values()) / 6,
-                    )
-            except Exception as e:
-                logger.warning("Impossible de persister l'évaluation : %s", str(e))
+        # On lit l'évaluation depuis MongoDB pour l'avoir dans le state
+        try:
+            db = get_database()
+            candidat = await db.candidats.find_one({"email": participant_identity})
+            if candidat and candidat.get("evaluations"):
+                latest_eval = candidat["evaluations"][-1]
+                scores = {
+                    "score_pertinence": float(latest_eval.get("score_pertinence", 5.0)),
+                    "score_clarte": float(latest_eval.get("score_clarte", 5.0)),
+                    "score_coherence": float(latest_eval.get("score_coherence", 5.0)),
+                    "score_maitrise_technique": float(latest_eval.get("score_maitrise_technique", 5.0)),
+                    "score_soft_skills": float(latest_eval.get("score_soft_skills", 5.0)),
+                    "score_argumentation": float(latest_eval.get("score_argumentation", 5.0)),
+                }
+                logger.info(
+                    "Évaluation RAG Few-Shot terminée. Scores: p=%.1f c=%.1f co=%.1f mt=%.1f ss=%.1f a=%.1f",
+                    scores["score_pertinence"], scores["score_clarte"],
+                    scores["score_coherence"], scores["score_maitrise_technique"],
+                    scores["score_soft_skills"], scores["score_argumentation"],
+                )
+                return {
+                    **state,
+                    "evaluation_scores": scores,
+                    "decision_status": "EVALUATED",
+                    "error": None,
+                }
+        except Exception as read_err:
+            logger.warning("Impossible de lire l'évaluation depuis MongoDB: %s", str(read_err))
 
     except Exception as e:
-        logger.exception("Erreur lors de l'évaluation NLP/ML")
+        logger.exception("Erreur lors de l'évaluation RAG Few-Shot")
         return {
             **state,
             "evaluation_scores": None,
             "decision_status": "EVALUATED",
-            "error": f"Evaluation failed: {str(e)}",
+            "error": f"Evaluation RAG failed: {str(e)}",
         }
 
     return {
         **state,
-        "evaluation_scores": scores,
+        "evaluation_scores": None,
         "decision_status": "EVALUATED",
         "error": None,
     }

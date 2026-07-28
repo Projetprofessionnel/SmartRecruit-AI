@@ -1,48 +1,33 @@
-from livekit.agents import TurnHandlingOptions
-
-
-def build_turn_handling():
+def build_turn_handling_kwargs() -> dict:
     """
-    Construit la configuration de gestion du tour de parole.
+    Retourne les kwargs à passer à AgentSession pour la gestion du tour de parole.
+
+    Utilise l'API TurnHandlingOptions (TypedDict, v2+) avec les sous-clés
+    endpointing/interruption/preemptive_generation au lieu des paramètres
+    dépréciés (min_endpointing_delay, etc.) qui seront supprimés dans
+    livekit-agents 2.0.
 
     Pourquoi ces réglages ?
-    - En pratique, sur des connexions à latence instable (ex: réseau mobile),
-      les micro-coupures et hésitations peuvent faire croire au système que
-      le candidat a terminé alors qu’il est encore en train de parler.
+    - Sur des connexions à latence instable (ex : réseau mobile), les micro-coupures
+      et hésitations peuvent faire croire au système que le candidat a terminé
+      alors qu'il est encore en train de parler.
     - Objectif : rendre le VAD/endpointing plus "patient" pour éviter de couper
-      la parole, et diminuer l’agressivité du TTS préemptif pour éviter un
-      chevauchement sur bruit/hésitation.
-
-    Séparation implicite "silence court" vs "silence long"
-    - endpointing.min_delay augmente : un court silence (hésitation) ne déclenche
-      pas immédiatement la fin de tour.
-    - endpointing.max_delay augmente : on attend un silence plus durable avant
-      de considérer que la réponse est terminée.
-
-    Note : on garde la structure et la compatibilité SDK intactes (mêmes clés
-    TurnHandlingOptions), seule la valeur de certains paramètres est ajustée.
+      la parole, et réduire les faux positifs d'interruption.
     """
-    return TurnHandlingOptions(
-        turn_detection="vad",
-        endpointing={
-            "mode": "dynamic",
-            # Silence court (hésitation) : toléré davantage avant de conclure "fin".
-            "min_delay": 1.8,
-            # Silence long (fin réelle) : on attend un intervalle plus durable.
-            "max_delay": 3.2,
+    return {
+        "turn_detection": "vad",
+        "turn_handling": {
+            "endpointing": {
+                "min_delay": 1.8,
+                "max_delay": 3.2,
+            },
+            "interruption": {
+                "enabled": True,
+                "min_interruption_duration": 0.8,
+                "resume_false_interruption": True,
+            },
+            "preemptive_generation": {
+                "enabled": False,
+            },
         },
-        interruption={
-            # Si le candidat reprend, on autorise une reprise un peu plus "souple".
-            "mode": "adaptive",
-            "min_duration": 0.8,
-            "resume_false_interruption": True,
-        },
-        preemptive_generation={
-            "enabled": True,
-            # Moins agressif : ne pas lancer un TTS préemptif sur un simple bruit/hésitation.
-            "preemptive_tts": False,
-            # Limites conservées pour éviter des comportements extrêmes.
-            "max_speech_duration": 10.0,
-            "max_retries": 2,
-        },
-    )
+    }

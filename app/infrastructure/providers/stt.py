@@ -1,4 +1,4 @@
-from livekit.agents import inference
+from livekit.plugins.deepgram import STT
 
 
 def build_stt():
@@ -9,8 +9,11 @@ def build_stt():
     - Convertir la voix du candidat (audio) en texte utilisable par le LLM.
     - En pratique, c'est votre "entrée cognitive" pour tout le flux vocal.
 
-    Note :
-    - On conserve le même modèle que dans l’implémentation actuelle afin de
-      ne pas casser le comportement existant.
+    Nécessite la variable d'environnement DEEPGRAM_API_KEY.
+    Modèle : Deepgram Nova-3 (français) — bonne reconnaissance du français
+    africain/européen, faible latence.
     """
-    return inference.STT(model="deepgram/nova-3:fr")
+    return STT(
+        model="nova-3",
+        language="fr",
+    )

@@ -12,7 +12,7 @@ L'architecture repose sur des micro-services Docker interconnectés :
 - **API FastAPI** (port 8000) : consultation + pipeline sourcing/matching
 - **Orchestrator API** (port 8081) : pipeline LangGraph, SSE streaming, interruption, rapports RH
 - **Token Server** (port 8001) : jetons LiveKit + interface web candidat
-- **Sentence-Transformers** : modèle `all-MiniLM-L6-v2` pour les embeddings
+- **Sentence-Transformers** : modèle `all-MiniLM-L6-v2` pour les embeddings (CPU-only)
 - **Frontend React** (port 5173) : interface utilisateur moderne avec Vite, Tailwind CSS, police Lato et FontAwesome
 
 ---
@@ -38,6 +38,14 @@ Les évaluations sont des **sous-documents** directement imbriqués dans le docu
   "telephone": "+237 6 99 88 77 66",
   "cv_url": "cv_jean.pdf",
   "competences": ["Python", "Docker", "FastAPI"],
+  "profil": "Développeur MERN évoluant vers data engineering...",
+  "experience_years": 3,
+  "diplomes": ["Master en Informatique - Université de Douala"],
+  "certifications": ["AWS Cloud Practitioner", "Google Data Analytics"],
+  "langues": [{"langue": "Français", "niveau": "Avancé"}, {"langue": "Anglais", "niveau": "Professionnel"}],
+  "centres_interet": ["Football", "Lecture", "IA Générative"],
+  "localisation": "Douala, Cameroun",
+  "experiences": ["Data Analyst Junior | Entreprise XYZ | 2022-2024"],
   "created_at": ISODate("..."),
   "decision_status": "READY_FOR_INTERVIEW",
   "matching_score": 0.872,
@@ -47,24 +55,86 @@ Les évaluations sont des **sous-documents** directement imbriqués dans le docu
 }
 ```
 
+Tous les champs extraits par **Gemini OCR** (`profil`, `experience_years`, `diplomes`, `certifications`, `langues`, `centres_interet`, `localisation`, `experiences`) sont désormais **intégralement persistés** dans MongoDB — aucune donnée extraite n'est perdue.
+
 ---
 
 ## Pipeline 1 : Sourcing & Matching Sémantique
 
 | Composant | Fichier | Rôle |
 |---|---|---|
-| **Sourcing Agent** | `app/agents/sourcing_agent.py` | Extraction PDF (PyMuPDF + fallback OCR), structuration NLP (regex), parsing compétences/email/diplômes |
+| **Sourcing Agent** | `app/agents/sourcing_agent.py` | Extraction PDF (Gemini OCR → PyMuPDF → pdfminer), structuration NLP (regex), parsing compétences/email/diplômes/expériences |
 | **Matching Agent** | `app/agents/matching_agent.py` | Embedding via `all-MiniLM-L6-v2`, requête ChromaDB cosinus, enrichissement MongoDB |
 | **Pipeline orchestrateur** | `app/application/sourcing_matching/pipeline.py` | Flux complet : sourcing → embedding → matching → shortlist MongoDB |
 | **Vector DB config** | `app/config/vector_db.py` | Client ChromaDB (cloud HTTP ou local persistent), collection `cv_embeddings` |
 
-### OCR Fallback pour PDFs scannés
+### OCR via Google Gemini Vision API pour PDFs scannés
 
-L'extraction de texte des PDFs suit deux étapes :
-1. **PyMuPDF** — extraction du texte sélectionnable. Si le résultat fait > 50 caractères, il est utilisé directement.
-2. **easyocr** — fallback automatique pour les PDFs scannés (image) : rendu page → image → OCR via easyocr (fr/en).
+L'extraction de texte des PDFs suit une stratégie à plusieurs niveaux :
 
-Si easyocr n'est pas installé, le système logue un avertissement et retourne un texte vide.
+1. **Gemini Vision API** (`google-genai` via `gemini-3.6-flash`) — **moteur OCR prioritaire** : conversion page → image (via `pdf2image` à 200 DPI) → reconnaissance IA. Gratuit, très précis, support français/anglais.
+2. **PyMuPDF** — fallback : extraction du texte sélectionnable pour les PDFs textuels.
+3. **pdfminer.six** — dernier fallback pour PDFs textuels complexes.
+
+#### Gestion des quotas et rate-limiting
+
+Le modèle `gemini-3.6-flash` (free tier) est limité à **20 requêtes/jour**. La fonction `_extract_with_gemini` intègre un **retry automatique avec backoff exponentiel** (5s, 10s, 20s) sur les erreurs 429 (`RESOURCE_EXHAUSTED`) pour chaque page du PDF.
+
+Si Gemini échoue après 3 tentatives, le système passe automatiquement aux fallbacks PyMuPDF/pdfminer.
+
+**Configuration requise :** Une clé `GOOGLE_API_KEY` doit être définie dans `.env`.
+
+---
+
+## Dataset d'évaluation NLP/ML
+
+Le projet intègre un **dataset synthétique** de **~10 000 paires (question métier, réponse candidat)** destiné à l'évaluation et à l'entraînement du module d'évaluation NLP/ML (`app/evaluation/nlp_evaluator.py`).
+
+### Constitution du dataset
+
+| Propriété | Valeur |
+|---|---|
+| **Volume** | ~10 000 échantillons |
+| **Domaines couverts** | 7 à 11 secteurs professionnels (Data Science, Développement logiciel, Marketing digital, Finance, Ressources Humaines, Gestion de projet, Cybersécurité, etc.) |
+| **Palier de qualité** | 4 niveaux : **Excellent** (~30%), **Moyen** (~30%), **Mauvais** (~20%), **Hors-sujet** (~20%) |
+| **Génération** | 100% synthétique via LLM, avec des règles de génération structurées par domaine et par palier de qualité |
+| **Contenu** | Question technique ou comportementale propre à un métier + réponse synthétique du candidat reflétant le palier de qualité cible |
+
+### Structure d'un échantillon
+
+Chaque paire du dataset est composée des champs suivants :
+
+| Champ | Description | Exemple |
+|---|---|---|
+| `domaine` | Secteur professionnel | `Data Science` |
+| `poste` | Intitulé du poste concerné | `Data Analyst Junior` |
+| `question` | Question posée par l'agent recruteur | « Comment gérer un jeu de données avec des valeurs manquantes ? » |
+| `reponse` | Réponse synthétique du candidat | Texte de 3 à 8 phrases selon le palier |
+| `palier_qualite` | `excellent`, `moyen`, `mauvais` ou `hors-sujet` | `excellent` |
+| `metriques` | Scores de référence (pertinence, clarté, cohérence) | `[9.2, 8.5, 9.0]` |
+
+### Méthodologie de validation
+
+Le dataset étant **100% synthétique**, une procédure de validation experte a été mise en place pour garantir la crédibilité académique :
+
+1. **Échantillonnage stratifié** — 380 lignes extraites proportionnellement par domaine et par palier de qualité (taille calculée pour une marge d'erreur de ±5% avec un niveau de confiance de 95% sur une population de 10 000).
+
+2. **Grille de validation fermée** — Chaque ligne de l'échantillon est soumise à un expert RH via un classeur Excel structuré (3 onglets : instructions, grille de validation, résumé de l'échantillon). L'expert évalue deux critères binaires par ligne :
+   - *La question est-elle pertinente pour le métier ?* (Oui / Non / Discutable)
+   - *Le score reflète-t-il la qualité réelle de la réponse ?* (Oui / Non / Partiellement)
+
+3. **Jeu de test sur données réelles (prévu)** — 60 à 100 réponses authentiques collectées auprès de recruteurs/managers seront utilisées comme *gold standard* pour valider la généralisation du modèle entraîné sur données synthétiques.
+
+4. **Métrique d'accord inter-annotateur** — Si un second expert valide le même échantillon, un *Cohen's Kappa* sera calculé pour mesurer l'accord inter-annotateur et renforcer la robustesse de la validation.
+
+### Utilisation dans le pipeline
+
+Le dataset est utilisé pour :
+- **Entraîner** le modèle ML (`app/models/saved_models/evaluator_model.pkl`) à prédire les 6 scores d'évaluation (pertinence, clarté, cohérence, maîtrise technique, soft skills, argumentation) à partir d'une transcription d'entretien.
+- **Valider** la qualité des évaluations produites par le `CustomMLEvaluator` (fallback heuristique) en comparant ses scores aux paliers de référence du dataset.
+- **Calibrer** les seuils de recommandation (À recruter ≥ 7/10, À revoir ≥ 4/10, Rejeté < 4/10) à partir de la distribution des scores observée sur le dataset.
+
+> **Note méthodologique :** L'absence initiale de données réelles est compensée par une validation experte sur échantillon stratifié + la collecte prévue d'un jeu de test réel, conformément aux bonnes pratiques des approches *weak supervision* et *self-instruct* en NLP.
 
 ---
 
@@ -112,7 +182,7 @@ Le `RecruitmentState` (TypedDict) transite à travers tous les nœuds :
 
 | Fonction | Type | Description |
 |---|---|---|
-| `node_sourcing(state)` | `async` | Parse le PDF, persist MongoDB + ChromaDB |
+| `node_sourcing(state)` | `async` | Parse le PDF, persist MongoDB (tous les champs StructuredCV) + ChromaDB |
 | `node_matching(state)` | `async` | Calcule le score cosinus CV ↔ JD |
 | `should_interview(state)` | synchrone | Routeur : shortlisté → entretien, sinon → rejet |
 | `node_prepare_interview(state)` | `async` | Génère salle LiveKit + jeton JWT → `READY_FOR_INTERVIEW` |
@@ -191,7 +261,7 @@ client = chromadb.PersistentClient(path="./data/chroma_db")
 
 | Méthode | Endpoint | Description |
 |---|---|---|
-| `POST` | `/sourcing/process-cv` | Upload PDF CV → parsing → MongoDB + embedding ChromaDB |
+| `POST` | `/sourcing/process-cv` | Upload PDF CV → parsing → MongoDB (tous les champs) + embedding ChromaDB |
 | `POST` | `/sourcing/match` | Texte JD → shortlist triée par score cosinus |
 
 ### Orchestrateur LangGraph
@@ -250,7 +320,7 @@ Configuré pour `http://localhost:5173` (frontend React).
 
 ---
 
-## Frontend React (v3.1.0)
+## Frontend React (v3.2.0)
 
 ### Stack technique
 
@@ -269,8 +339,7 @@ App.jsx
 ├── SystemStatus.jsx         ← Panneau de Contrôle
 ├── LangGraphVisualizer.jsx  ← Suivi du Graphe (SSE temps réel)
 ├── CandidatesTable.jsx      ← Shortlist & Actions
-├── InterviewRoom.jsx        ← Salle d'entretien vidéo (route /interview/:token)
-└── LiveKitRoomWindow.jsx    ← Salon d'Entretien (popup autonome)
+└── LiveKitRoomWindow.jsx    ← Salon d'Entretien (popup, route /room)
 ```
 
 ### 1. SystemStatus.jsx — Panneau de Contrôle
@@ -322,57 +391,25 @@ const STATUS_CONFIG = {
 | **Score** | Badge vert (≥60%) ou rouge (<60%) avec indicateur de tendance |
 | **Statut** | Badge pastel : Source, Matché, Prêt entretien, Rejeté, Évalué |
 | **Recommandation ML** | Calculée depuis la moyenne des 6 scores : À recruter (≥7), À revoir (≥4), Rejeté |
-| **Actions** | Bouton "📄 Rapport" (`/reports/download/{id}`), Bouton "🎥 Visio" (ouvre LiveKitRoomWindow) |
+| **Actions** | Bouton "📄 Rapport" (`/reports/download/{id}`), Bouton "🎥 Visio" (ouvre `/room?token=...&candidat_id=...`) |
 
 **Filtres disponibles :** Tous, Source, Matché, Prêt entretien, Rejeté, Évalué
 
 **Mise à jour temps réel :** Écoute les événements `candidate:update` émis par le pipeline.
 
-### 4. InterviewRoom.jsx — Salle d'Entretien Vidéo
+### 4. LiveKitRoomWindow.jsx — Salon d'Entretien (popup)
 
-**Rôle :** Composant complet de visioconférence avec le Professeur Penpen, accessible via `/interview/:token`.
+**Rôle :** Composant autonome unique pour l'entretien vocal, chargé dans une popup via la route `/room?token=...&candidat_id=...`.
 
 | Fonctionnalité | Détail |
 |---|---|
-| **Validation token** | Vérifie le token d'entretien auprès de l'API avant de rejoindre |
-| **Validation lazy** | Si aucun token dans l'URL, l'état ERROR est défini dès l'initialisation (pas de setState synchrone dans l'effet) |
+| **Validation token** | Valide le token via `GET /interview/validate/{token}` puis récupère l'URL LiveKit |
+| **Audio distant** | Fix autoplay policy via élément `<audio>` caché + `track.attach()` pour les tracks audio entrants |
+| **Contrôles** | Micro (mute/unmute), Caméra (on/off), Raccrocher |
+| **Avatar** | Professeur Penpen animé (SVG) avec indication "En train de parler..." |
 | **Timer** | Chronomètre d'appel en direct |
-| **Contrôles** | Micro (mute/unmute), Caméra (on/off), Raccrocher |
-| **Avatar** | Professeur Penpen animé avec indication vocale |
-| **Galeries vidéo** | Candidat + remote (Professeur Penpen) |
-| **États** | LOADING, WELCOME, JOINING, CONNECTED, ENDED, ERROR |
-
-### 5. LiveKitRoomWindow.jsx — Salon d'Entretien (popup)
-
-**Rôle :** Composant autonome chargé dans une popup pour l'entretien.
-
-| Fonctionnalité | Détail |
-|---|---|
-| **Détection** | S'active automatiquement si `?token=` est présent dans l'URL |
-| **Contrôles** | Micro (mute/unmute), Caméra (on/off), Raccrocher |
+| **États** | connecting, connected, error |
 | **Erreurs** | Écran d'erreur si token ou ID candidat manquant |
-
-### Structure des fichiers
-
-```
-frontend/
-├── index.html                       ← Entry point + CDN FontAwesome
-├── eslint.config.js                 ← ESLint flat config (recommended + react-hooks + refresh)
-├── vite.config.js                   ← Vite + Tailwind plugin
-├── package.json                     ← Dépendances React, Tailwind
-├── src/
-│   ├── main.jsx                     ← Point d'entrée React
-│   ├── index.css                    ← Lato + Tailwind imports
-│   ├── App.jsx                      ← Layout principal + routage (/interview/:token, *)
-│   └── components/
-│       ├── SystemStatus.jsx         ← Panneau de Contrôle
-│       ├── LangGraphVisualizer.jsx  ← Suivi du Graphe SSE
-│       ├── CandidatesTable.jsx      ← Shortlist & Actions
-│       ├── InterviewRoom.jsx        ← Salle d'entretien vidéo
-│       └── LiveKitRoomWindow.jsx    ← Salon d'Entretien (popup)
-├── dist/                            ← Build de production
-└── public/                          ← Assets statiques
-```
 
 ### Commandes Frontend
 
@@ -421,6 +458,105 @@ Cela permet d'exécuter l'API sans Docker (`uvicorn app.api.main:app --port 8081
 
 ---
 
+## Persistance mémoire Redis — Conversation & État de session
+
+### Architecture
+
+La mémoire d'entretien est stockée dans **Redis Cloud** avec les mécanismes suivants :
+
+| Couche | Fichier | Rôle |
+|---|---|---|
+| **Client Redis** | `app/infrastructure/redis/client.py` | Client async (keepalive, retry, timeout, pool 20 connexions) |
+| **Memory Repository** | `app/application/agent/memory.py` | `load()` / `save()` — sérialisation JSON + TTL 24h |
+| **Persistance temps réel** | `entrypoints/worker.py` | Handler `conversation_item_added` → sauvegarde à chaque message |
+| **Sauvegarde finale** | `entrypoints/worker.py` | Handler `room.disconnected` → flush + nettoyage lock |
+| **Anti-double-agent** | `entrypoints/worker.py` | Lock Redis `SETNX agent_lock:{room_name}` (non bloquant) |
+
+### Format des clés Redis
+
+```
+interview_memory:v1:{room_name}
+  → {
+      "current_question_index": 5,
+      "messages": [
+        {"role": "agent", "content": "Bonjour..."},
+        {"role": "interlocuteur", "content": "Je suis..."}
+      ]
+    }
+```
+
+**TTL** : 24h (86 400 s) — renouvelé à chaque `save()`.  
+Les clés expirent automatiquement après l'entretien, aucun nettoyage manuel nécessaire.
+
+### Cycle de vie complet
+
+```
+ENTRYPOINT (candidat rejoint la room)
+  │
+  ├── 1. Redis Lock (SETNX) → anti-double-agent (non bloquant si déjà présent)
+  │
+  └── _initialize_agent()
+       │
+       ├── 2. InterviewMemory.load(room_name) → restaure l'historique
+       │      (retourne structure vide si première visite)
+       │
+       ├── 3. refresh_context() → injecte l'historique dans le prompt LLM
+       │
+       ├── 4. session.on("conversation_item_added") → handler de persistance
+       │      (enregistré AVANT le premier message, donc aucun message perdu)
+       │
+       ├── 5. session.generate_reply() → premier message (accueil vocal)
+       │
+       └── (pendant l'entretien) → chaque message est persisté dans Redis
+            via le handler on_conversation_item_added
+
+SHUTDOWN (room.disconnected)
+  │
+  ├── InterviewMemory.save() → dernière sauvegarde (flush buffer)
+  ├── Fermeture du client Redis mémoire
+  └── Redis lock DELETE → libère la room
+```
+
+### Normalisation des rôles
+
+Les messages sont normalisés avant stockage pour garantir la cohérence :
+
+| Rôle entrant | Rôle stocké |
+|---|---|
+| `user`, `interlocuteur`, `candidate` | `interlocuteur` |
+| `assistant`, `agent` | `agent` |
+| *autre* | tel quel |
+
+### Gestion d'erreurs
+
+- **Redis indisponible** : le système continue sans persistance (log warning, aucune exception bloquante)
+- **Lock indisponible** : l'agent démarre quand même (log warning)
+- **TTL automatique** : la clé expire après 24h d'inactivité, même en cas de shutdown non propre
+
+---
+
+## Résolution des problèmes audio (son)
+
+Les logs d'erreur suivants ont été rencontrés et corrigés :
+
+| Symptôme | Cause | Correction |
+|---|---|---|
+| "Agent deja actif dans cette room, abandon." Le son ne sort pas, l'agent ne démarre pas | Le lock Redis `SETNX` était bloquant. Si un crash précédent laissait le lock, l'agent se déconnectait immédiatement | Lock rendu non bloquant — l'agent continue même si le lock existe (TTL 1h finit par le libérer) |
+| "En train de parler..." affiché mais aucun son audible | Le handler `TrackSubscribed` ne traitait que les tracks `video`, ignorant les tracks `audio` entrants | Ajout de `if (track.kind === "audio") track.attach()` dans les deux composants frontend |
+| Son bloqué dans la popup (autoplay policy) | Le navigateur bloque `track.attach()` si la popup n'a pas eu d'interaction utilisateur | Ajout d'un élément `<audio ref={remoteAudioRef} autoPlay playsInline style={{ display:'none' }} />` explicite dans le DOM |
+
+---
+
+## Build Docker optimisé
+
+Le `Dockerfile` a été optimisé pour :
+
+- **Éviter les packages GPU inutiles** : PyTorch est installé depuis l'index CPU-only (`--extra-index-url https://download.pytorch.org/whl/cpu`), ce qui évite le téléchargement de ~366 MB de packages CUDA (`nvidia_cudnn`, etc.)
+- **Installation par étapes** : Les packages sont groupés par dépendance pour une meilleure résilience réseau et un meilleur cache Docker
+- **Poppler-utils inclus** : nécessaire pour `pdf2image` (conversion PDF → images pour Gemini OCR)
+
+---
+
 ## Structure du projet
 
 ```
@@ -428,7 +564,7 @@ Cela permet d'exécuter l'API sans Docker (`uvicorn app.api.main:app --port 8081
 ├── app/
 │   ├── agents/
 │   │   ├── matching_agent.py       # Embedding + matching sémantique + enrichissement MongoDB
-│   │   └── sourcing_agent.py       # Extraction PDF (PyMuPDF + OCR) + parsing NLP
+│   │   └── sourcing_agent.py       # Extraction PDF (Gemini OCR + PyMuPDF + fallback) + parsing NLP
 │   ├── api/
 │   │   ├── __init__.py
 │   │   └── main.py                 # Endpoints orchestrateur LangGraph (SSE, interrupt, reports, interview/validate, interview/end)
@@ -509,7 +645,7 @@ Cela permet d'exécuter l'API sans Docker (`uvicorn app.api.main:app --port 8081
 Candidat rejoint la room
   → build_candidate_context() : MongoDB (nom, compétences) + ChromaDB (score cosinus)
   → RecruteurAgent (prompt fusionné 4 couches)
-  → Candidat (voix) → Deepgram STT → LLM → Cartesia TTS → Candidat (audio)
+  → Candidat (voix) → Deepgram STT → LLM → ElevenLabs TTS → Candidat (audio)
                            ↓                        ↓
                       Redis (mémoire)        Évaluation NLP/ML
                                               (6 scores + forces/faiblesses)
@@ -524,7 +660,7 @@ Candidat rejoint la room
 POST /orchestrator/run-stream (SSE)
   → scan automatique de data/cvs/
   → Pour chaque CV :
-      node_sourcing : PDF → MongoDB → ChromaDB
+      node_sourcing : PDF → MongoDB (tous les champs) → ChromaDB
       node_matching : cosinus CV ↔ JD
       Route : shortlisté (≥0.60) → node_prepare_interview → READY_FOR_INTERVIEW
               rejeté (<0.60)    → node_reject_candidate → REJECTED_LOW_SCORE
@@ -549,9 +685,10 @@ CandidatesTable → GET /reports/download/{id}  (bouton Rapport)
                 → window.open(/room?token=...) (bouton Visio)
                 ← événement candidate:update    (mise à jour temps réel)
   ↓
-InterviewRoom → /interview/:token              (route React Router)
-              → GET /interview/validate/{token}
-              → Connexion LiveKit
+LiveKitRoomWindow → /room?token=...&candidat_id=... (popup)
+                  → GET /interview/validate/{token}
+                  → Connexion LiveKit
+                  → track.attach(audio) → son diffusé
 ```
 
 ---
@@ -561,12 +698,12 @@ InterviewRoom → /interview/:token              (route React Router)
 ### Variables d'environnement (`.env`)
 ```env
 # LiveKit
-LIVEKIT_URL=wss://ai-recruiter-agent-4vwzp97i.livekit.cloud
+LIVEKIT_URL=wss://smartrecruit-ai-hc9kdutg.livekit.cloud
 LIVEKIT_API_KEY=...
 LIVEKIT_API_SECRET=...
 
 # MongoDB (Atlas ou local)
-MONGODB_URI=mongodb+srv://user:pass@cluster0.xxxxx.mongodb.net/?appName=Cluster0&tlsInsecure=true
+MONGODB_URI=mongodb+srv://user:pass@cluster0.xxxxx.mongodb.net/?appName=Cluster0
 
 # Redis (Cloud)
 REDIS_URL=redis://default:pass@host:port
@@ -581,10 +718,13 @@ CHROMA_DATABASE=SmartRecrutAI-db
 # Mode Local (utilisé si CHROMA_HOST n'est pas défini)
 # CHROMA_PERSIST_DIR=./data/chroma_db
 
+# Gemini OCR — clé gratuite : https://aistudio.google.com/app/apikey
+GOOGLE_API_KEY=AIzaSy...
+
 # STT / LLM / TTS keys
 DEEPGRAM_API_KEY=...
-CARTESIA_API_KEY=...
 ELEVEN_API_KEY=...
+GROQ_API_KEY=...
 ```
 
 ---
@@ -612,7 +752,7 @@ cd frontend && npm run lint
 cd frontend && npm run build
 
 # Docker Compose (tous les services)
-docker compose up -d
+docker compose up -d --build
 ```
 
 ---

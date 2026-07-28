@@ -56,6 +56,21 @@ def _build_embedding(text: str) -> np.ndarray:
     return _ensure_numpy_vector(vec)
 
 
+def compute_cosine_similarity(text_a: str, text_b: str) -> float:
+    """
+    Calcule la similarité cosinus entre DEUX TEXTES quelconques
+    (CV et fiche de poste) en les encodant tous les deux avec le modèle.
+
+    Utile pour les appels où l'on ne peut pas compter sur les embeddings
+    stockés dans ChromaDB.
+    """
+    if not text_a or not text_b:
+        return 0.0
+    emb_a = _build_embedding(text_a)
+    emb_b = _build_embedding(text_b)
+    return _cosine_similarity(emb_a, emb_b)
+
+
 def _metadata_value(metadata: object, key: str) -> Optional[str]:
     if not isinstance(metadata, dict):
         return None
@@ -157,8 +172,14 @@ async def match_job_description(
     Contrairement à l'ancienne version, cette fonction enrichit les résultats
     avec les données les plus récentes depuis MongoDB (Nom, Email, _id).
 
+    IMPORTANT : ChromaDB peut ne pas retourner les embeddings stockés dans sa réponse.
+    Dans ce cas, on recalcule le score en encodant le texte du document (cv_text)
+    récupéré depuis ChromaDB. En dernier recours, on utilise la distance ChromaDB
+    comme approximation.
+
     NB: Chroma renvoie une distance selon sa métrique. Pour garantir le cosinus exact,
-    on recalcule un score cosinus à partir des embeddings récupérés si possible.
+    on recalcule un score cosinus à partir des embeddings récupérés si possible,
+    ou on encode le texte du CV.
     """
     if not jd_text or not jd_text.strip():
         raise ValueError("jd_text is required")
@@ -175,17 +196,40 @@ async def match_job_description(
 
     ids = (res.get("ids") or [[]])[0]
     metadatas = (res.get("metadatas") or [[]])[0]
+    documents = (res.get("documents") or [[]])[0]
     embeddings = (res.get("embeddings") or [[]])[0]
+    distances = (res.get("distances") or [[]])[0]
 
     out: list[MatchedCV] = []
     for i, chroma_id in enumerate(ids):
         md = metadatas[i] if i < len(metadatas) else {}
+        doc_text = documents[i] if i < len(documents) else ""
         cv_emb = embeddings[i] if i < len(embeddings) else None
+        dist = distances[i] if i < len(distances) else None
 
         score = 0.0
-        if isinstance(cv_emb, list):
-            cv_vec = _ensure_numpy_vector(np.array(cv_emb, dtype=np.float32))
-            score = _cosine_similarity(query_embedding, cv_vec)
+
+        # Stratégie 1 : utiliser l'embedding stocké (idéal)
+        if isinstance(cv_emb, list) and len(cv_emb) > 0:
+            try:
+                cv_vec = _ensure_numpy_vector(np.array(cv_emb, dtype=np.float32))
+                score = _cosine_similarity(query_embedding, cv_vec)
+            except Exception as e:
+                logger.warning("Embedding retrieval score failed for %s: %s", chroma_id, str(e))
+                score = 0.0
+
+        # Stratégie 2 : l'embedding n'a pas été retourné → encoder le texte du CV
+        if score == 0.0 and doc_text and len(doc_text) > 20:
+            try:
+                doc_emb = _build_embedding(doc_text)
+                score = _cosine_similarity(query_embedding, doc_emb)
+            except Exception as e:
+                logger.warning("Re-encode fallback failed for %s: %s", chroma_id, str(e))
+
+        # Stratégie 3 : approximation via la distance ChromaDB (L2 → score)
+        if score == 0.0 and dist is not None:
+            # Conversion L2 → similarité approximative : 1 / (1 + L2)
+            score = max(0.0, min(1.0, 1.0 / (1.0 + float(dist))))
 
         # Enrichissement depuis MongoDB
         candidat_oid_str, nom, email, cv_url = await _enrich_from_mongodb(

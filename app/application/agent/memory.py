@@ -13,6 +13,11 @@ logger = logging.getLogger("smartrecrut-ai-agent")
 #   interview_memory:v1:ROOM_NAME
 _MEM_KEY_PREFIX = "interview_memory:v1:"
 
+# Durée de validité des clés mémoire (TTL) en secondes.
+# 24h = 86400s — suffisant pour une session d'entretien + relecture.
+# Après ce délai, la clé est automatiquement supprimée par Redis.
+_MEM_KEY_TTL = 86400
+
 
 @dataclass
 class InterviewMemoryData:
@@ -100,6 +105,10 @@ class InterviewMemory:
         }
 
         try:
-            await self._redis.set(key, json.dumps(payload))
+            # On utilise SET avec EX (TTL) pour que Redis expire automatiquement
+            # la clé après _MEM_KEY_TTL secondes. Le TTL est réinitialisé à
+            # chaque save(), ce qui est correct : tant que l'entretien est actif,
+            # la clé reste valide.
+            await self._redis.set(key, json.dumps(payload), ex=_MEM_KEY_TTL)
         except Exception as e:
             logger.error("Redis save failed key=%s err=%s", key, str(e))

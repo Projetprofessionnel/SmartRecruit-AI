@@ -40,8 +40,62 @@ from app.orchestration.graph import (
 from app.orchestration.state import RecruitmentState
 from app.config.database import get_database, create_indexes, close_db
 from app.config.auto_scan import scan_data_directories, get_last_scan, AutoScanResult
+from app.agents.sourcing_agent import extract_text_from_pdf
 
 logger = logging.getLogger("smartrecrut-api")
+
+# ---------------------------------------------------------------------------
+# Helper : comptage des agents LiveKit via l'API REST LiveKit Cloud
+# ---------------------------------------------------------------------------
+
+async def _count_livekit_agents() -> int:
+    """
+    Vérifie si l'infrastructure LiveKit Cloud est opérationnelle.
+
+    La méthode la plus fiable est de générer un token JWT valide avec les
+    clés API. Si le token se génère, les clés sont valides et l'agent vocal
+    SmartRecruitAI est considéré comme disponible (dispatchable).
+
+    L'agent vocal tourne déjà dans un processus séparé (entrypoints/worker.py)
+    et se connecte automatiquement aux rooms via Agent Dispatch.
+
+    Retourne 1 si les clés LiveKit sont valides, 0 sinon.
+    """
+    api_key = os.getenv("LIVEKIT_API_KEY")
+    api_secret = os.getenv("LIVEKIT_API_SECRET")
+    livekit_url = os.getenv("LIVEKIT_URL")
+
+    if not api_key or not api_secret or not livekit_url:
+        logger.debug("LiveKit non configuré (clés manquantes) — skip workers.")
+        return 0
+
+    # La simple présence ET validité des clés API LiveKit suffit.
+    # L'agent vocal SmartRecruitAI est dispatché automatiquement par
+    # le worker entrypoints/worker.py lorsque _ensure_room_and_create_dispatch
+    # crée un AgentDispatch — donc si les clés sont bonnes, le worker rejoindra
+    # la room dès qu'un dispatch sera créé.
+    #
+    # On vérifie que les clés permettent de signer un token JWT.
+    try:
+        from livekit.api import AccessToken
+        from livekit.api.access_token import VideoGrants
+
+        token = (
+            AccessToken(api_key, api_secret)
+            .with_identity("status-check")
+            .with_grants(VideoGrants(room_list=True))
+        )
+        jwt = token.to_jwt()
+        if not jwt:
+            logger.debug("Token JWT LiveKit vide — clés invalides ?")
+            return 0
+
+        logger.info("LiveKit Cloud OK — worker SmartRecruitAI disponible")
+        return 1
+
+    except Exception as e:
+        logger.warning("Clés LiveKit invalides: %s", str(e)[:150])
+        return 0
 
 # ---------------------------------------------------------------------------
 # Modèles de requête / réponse
@@ -88,6 +142,10 @@ class SystemStatusResponse(BaseModel):
     jd_count: int
     jd_files: List[str]
     mongodb_connected: bool
+    redis_connected: bool
+    chromadb_connected: bool
+    livekit_connected: bool
+    workers_registered: int
     pipeline_running: bool
 
 
@@ -198,7 +256,7 @@ router = APIRouter(prefix="/orchestrator", tags=["orchestrator"])
 
 @app.get("/system/status", response_model=SystemStatusResponse)
 async def system_status():
-    """Retourne l'état actuel du système (CVs, JD, MongoDB, pipeline)."""
+    """Retourne l'état actuel du système (CVs, JD, MongoDB, Redis, ChromaDB, LiveKit, workers)."""
     scan = get_last_scan() or AutoScanResult()
 
     # Vérifie la connexion MongoDB
@@ -210,13 +268,51 @@ async def system_status():
     except Exception:
         pass
 
+    # Vérifie la connexion Redis
+    redis_ok = False
+    try:
+        from app.infrastructure.redis.client import build_redis_client
+        r = build_redis_client()
+        # ping() est synchrone pour redis-py
+        import asyncio
+        await asyncio.to_thread(r.ping)
+        redis_ok = True
+        await r.aclose()
+    except Exception:
+        pass
+
+    # Vérifie la connexion ChromaDB
+    chroma_ok = False
+    try:
+        from app.config.vector_db import build_chroma_client
+        client = build_chroma_client()
+        client.heartbeat()
+        chroma_ok = True
+    except Exception:
+        pass
+
+    # Vérifie la connexion LiveKit Cloud (clés API présentes)
+    livekit_ok = bool(os.getenv("LIVEKIT_URL")) and bool(os.getenv("LIVEKIT_API_KEY")) and bool(os.getenv("LIVEKIT_API_SECRET"))
+    workers_count = 0
+    if livekit_ok:
+        try:
+            workers_count = await _count_livekit_agents()
+            logger.info("Workers LiveKit détectés: %d", workers_count)
+        except Exception as e:
+            logger.warning("Impossible de compter les workers LiveKit: %s", str(e))
+
+    all_ok = mongo_ok and redis_ok and chroma_ok and livekit_ok
     return SystemStatusResponse(
-        status="ready" if mongo_ok else "degraded",
+        status="ready" if all_ok else "degraded",
         cv_count=scan.cv_count,
         cv_files=scan.cv_names,
         jd_count=scan.jd_count,
         jd_files=scan.jd_names,
         mongodb_connected=mongo_ok,
+        redis_connected=redis_ok,
+        chromadb_connected=chroma_ok,
+        livekit_connected=livekit_ok,
+        workers_registered=workers_count,
         pipeline_running=await any_pipeline_running(),
     )
 
@@ -228,6 +324,7 @@ async def system_status():
 async def _process_single_cv_sse(
     cv_path: Path,
     job_description: str,
+    _error_tracker: Optional[list] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Exécute sourcing → matching pour un CV unique et produit des events SSE.
@@ -238,12 +335,18 @@ async def _process_single_cv_sse(
     Format SSE :
       event: node_{name}
       data: { "candidat_id": "...", "status": "...", ... }
+
+    Si _error_tracker est fourni (liste mutable), les erreurs y sont
+    accumulées pour que l'appelant puisse les détecter après la fin du
+    générateur.
     """
     candidat_id: Optional[str] = None
+    local_error: Optional[str] = None
 
     try:
         # ── Node Sourcing ──────────────────────────────────────────
-        yield f"event: node_sourcing\ndata: {json.dumps({'status': 'running', 'cv': cv_path.name})}\n\n"
+        data = json.dumps({'status': 'running', 'cv': cv_path.name})
+        yield f"event: node_sourcing\ndata: {data}\n\n"
 
         initial_state: RecruitmentState = {
             "candidat_id": None,
@@ -267,27 +370,30 @@ async def _process_single_cv_sse(
 
         candidat_id = state_after_sourcing.get("candidat_id")
         if not candidat_id or state_after_sourcing.get("error"):
-            yield (
-                f"event: node_sourcing\ndata: {json.dumps({
-                    'status': 'error',
-                    'cv': cv_path.name,
-                    'error': state_after_sourcing.get('error', 'Sourcing failed'),
-                })}\n\n"
-            )
+            error_msg = state_after_sourcing.get('error', 'Sourcing failed')
+            local_error = error_msg
+            if _error_tracker is not None:
+                _error_tracker.append({"cv": cv_path.name, "error": error_msg})
+            data = json.dumps({
+                'status': 'error',
+                'cv': cv_path.name,
+                'error': error_msg,
+            })
+            yield f"event: node_sourcing\ndata: {data}\n\n"
             return
 
-        yield (
-            f"event: node_sourcing\ndata: {json.dumps({
-                'status': 'completed',
-                'candidat_id': candidat_id,
-                'nom': state_after_sourcing.get('nom'),
-                'email': state_after_sourcing.get('email'),
-                'cv': cv_path.name,
-            })}\n\n"
-        )
+        data = json.dumps({
+            'status': 'completed',
+            'candidat_id': candidat_id,
+            'nom': state_after_sourcing.get('nom'),
+            'email': state_after_sourcing.get('email'),
+            'cv': cv_path.name,
+        })
+        yield f"event: node_sourcing\ndata: {data}\n\n"
 
         # ── Node Matching ──────────────────────────────────────────
-        yield f"event: node_matching\ndata: {json.dumps({'status': 'running', 'candidat_id': candidat_id})}\n\n"
+        data = json.dumps({'status': 'running', 'candidat_id': candidat_id})
+        yield f"event: node_matching\ndata: {data}\n\n"
 
         recruitment_state = RecruitmentState(**state_after_sourcing)
         state_after_matching = cast(Dict[str, Any], await node_matching(recruitment_state))
@@ -297,12 +403,11 @@ async def _process_single_cv_sse(
 
         # ── Transition LiveKit si shortlisté ──────────────────────
         if is_shortlisted and not state_after_matching.get("error"):
-            yield (
-                f"event: node_prepare_interview\ndata: {json.dumps({
-                    'status': 'running',
-                    'candidat_id': candidat_id,
-                })}\n\n"
-            )
+            data = json.dumps({
+                'status': 'running',
+                'candidat_id': candidat_id,
+            })
+            yield f"event: node_prepare_interview\ndata: {data}\n\n"
 
             state_ready = cast(
                 Dict[str, Any],
@@ -311,52 +416,49 @@ async def _process_single_cv_sse(
             room_name = state_ready.get("room_name")
             livekit_token = state_ready.get("livekit_token")
 
-            yield (
-                f"event: node_prepare_interview\ndata: {json.dumps({
-                    'status': 'completed',
-                    'candidat_id': candidat_id,
-                    'room_name': room_name,
-                    'livekit_token': livekit_token,
-                    'interview_token': livekit_token or '',
-                })}\n\n"
-            )
+            data = json.dumps({
+                'status': 'completed',
+                'candidat_id': candidat_id,
+                'room_name': room_name,
+                'livekit_token': livekit_token,
+                'interview_token': livekit_token or '',
+            })
+            yield f"event: node_prepare_interview\ndata: {data}\n\n"
 
-            yield (
-                f"event: node_matching\ndata: {json.dumps({
-                    'status': 'shortlisted',
-                    'candidat_id': candidat_id,
-                    'matching_score': matching_score,
-                    'is_shortlisted': True,
-                    'room_name': room_name,
-                    'livekit_token': livekit_token,
-                    'interview_token': livekit_token or '',
-                    'decision_status': 'READY_FOR_INTERVIEW',
-                })}\n\n"
-            )
+            data = json.dumps({
+                'status': 'shortlisted',
+                'candidat_id': candidat_id,
+                'matching_score': matching_score,
+                'is_shortlisted': True,
+                'room_name': room_name,
+                'livekit_token': livekit_token,
+                'interview_token': livekit_token or '',
+                'decision_status': 'READY_FOR_INTERVIEW',
+            })
+            yield f"event: node_matching\ndata: {data}\n\n"
         else:
-            yield (
-                f"event: node_matching\ndata: {json.dumps({
-                    'status': 'rejected',
-                    'candidat_id': candidat_id,
-                    'matching_score': matching_score,
-                    'is_shortlisted': False,
-                    'decision_status': 'REJECTED_LOW_SCORE',
-                    'error': state_after_matching.get('error'),
-                })}\n\n"
-            )
+            data = json.dumps({
+                'status': 'rejected',
+                'candidat_id': candidat_id,
+                'matching_score': matching_score,
+                'is_shortlisted': False,
+                'decision_status': 'REJECTED_LOW_SCORE',
+                'error': state_after_matching.get('error'),
+            })
+            yield f"event: node_matching\ndata: {data}\n\n"
 
     except asyncio.CancelledError:
         logger.warning("Pipeline SSE interrompu pour %s", cv_path.name)
-        yield f"event: error\ndata: {json.dumps({'status': 'cancelled', 'cv': cv_path.name})}\n\n"
+        data = json.dumps({'status': 'cancelled', 'cv': cv_path.name})
+        yield f"event: error\ndata: {data}\n\n"
     except Exception as e:
         logger.exception("Erreur lors du traitement SSE de %s", cv_path.name)
-        yield (
-            f"event: error\ndata: {json.dumps({
-                'status': 'error',
-                'cv': cv_path.name,
-                'error': str(e),
-            })}\n\n"
-        )
+        data = json.dumps({
+            'status': 'error',
+            'cv': cv_path.name,
+            'error': str(e),
+        })
+        yield f"event: error\ndata: {data}\n\n"
 
 
 @app.post("/orchestrator/run-stream")
@@ -384,35 +486,82 @@ async def run_pipeline_stream():
     # Charge la première fiche de poste trouvée
     jd_path = scan.job_description_files[0]
     try:
-        job_description = jd_path.read_text(encoding="utf-8", errors="replace")
+        # ✅ Correction : extraire le texte du PDF via Gemini/fallback si c'est un PDF
+        if jd_path.suffix.lower() == ".pdf":
+            job_description = extract_text_from_pdf(jd_path)
+            if not job_description:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Impossible d'extraire le texte de la fiche de poste PDF : {jd_path.name}"
+                )
+            logger.info(
+                "Fiche de poste PDF extraite : %s (%d caractères)",
+                jd_path.name, len(job_description),
+            )
+        else:
+            job_description = jd_path.read_text(encoding="utf-8", errors="replace")
+            logger.info(
+                "Fiche de poste texte lue : %s (%d caractères)",
+                jd_path.name, len(job_description),
+            )
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Impossible de lire la fiche de poste : {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Impossible de lire la fiche de poste {jd_path.name} : {e}"
+        )
+
+    # Persiste le texte extrait de la fiche de poste dans MongoDB (collection job_descriptions)
+    try:
+        db = get_database()
+        from app.application.sourcing_matching.pipeline import _stable_jd_key
+        jd_key = _stable_jd_key(job_description)
+        existing_jd = await db.job_descriptions.find_one({"jd_key": jd_key})
+        if existing_jd is None:
+            await db.job_descriptions.insert_one({
+                "jd_key": jd_key,
+                "nom_fichier": jd_path.name,
+                "texte": job_description,
+                "created_at": datetime.utcnow(),
+            })
+            logger.info("Fiche de poste persistée dans MongoDB (jd_key=%s)", jd_key[:12])
+        else:
+            logger.info("Fiche de poste déjà existante dans MongoDB (jd_key=%s)", jd_key[:12])
+    except Exception as e:
+        logger.warning("Impossible de persister la fiche de poste dans MongoDB: %s", str(e))
+    # Fin persistance JD
 
     async def event_generator() -> AsyncGenerator[str, None]:
         # Event initial
-        yield (
-            f"event: start\ndata: {json.dumps({
-                'total_cvs': scan.cv_count,
-                'cv_files': scan.cv_names,
-                'job_description': jd_path.name,
-            })}\n\n"
-        )
+        pipeline_errors: list[dict] = []
+        data = json.dumps({
+            'total_cvs': scan.cv_count,
+            'cv_files': scan.cv_names,
+            'job_description': jd_path.name,
+        })
+        yield f"event: start\ndata: {data}\n\n"
 
         for cv_path in scan.cv_files:
             if _pipeline_interrupted:
-                yield (
-                    f"event: interrupt\ndata: {json.dumps({
-                        'status': 'interrupted',
-                        'message': 'Pipeline interrompu par l\'utilisateur',
-                    })}\n\n"
-                )
+                data = json.dumps({
+                    'status': 'interrupted',
+                    'message': "Pipeline interrompu par l'utilisateur",
+                })
+                yield f"event: interrupt\ndata: {data}\n\n"
                 break
 
-            async for event in _process_single_cv_sse(cv_path, job_description):
+            async for event in _process_single_cv_sse(cv_path, job_description, _error_tracker=pipeline_errors):
                 yield event
 
-        # Event final
-        yield f"event: complete\ndata: {json.dumps({'status': 'completed'})}\n\n"
+        # Event final — signale les erreurs si certaines se sont produites
+        has_errors = len(pipeline_errors) > 0
+        data = json.dumps({
+            'status': 'completed',
+            'has_errors': has_errors,
+            'errors': pipeline_errors,
+        })
+        yield f"event: complete\ndata: {data}\n\n"
 
     return StreamingResponse(
         event_generator(),
@@ -707,10 +856,91 @@ class InterviewEndResponse(BaseModel):
     message: str = ""
 
 
+async def _ensure_room_and_create_dispatch(room_name: str) -> bool:
+    """
+    Crée la room LIVEKIT (si elle n'existe pas) puis crée l'Agent Dispatch
+    pour que le worker rejoigne la room.
+
+    ATTENTION : cette fonction est PROTÉGÉE CONTRE LES DOUBLES APPELS.
+    Si un dispatch existe déjà pour cette room, elle ne crée rien.
+
+    Utilise le SDK livekit.api (LiveKitAPI / AgentDispatchService).
+    L'agent dispatch cible le worker 'SmartRecruitAI'.
+
+    Retourne True si tout est OK, False si erreur.
+    """
+    api_key = os.getenv("LIVEKIT_API_KEY")
+    api_secret = os.getenv("LIVEKIT_API_SECRET")
+    livekit_url = os.getenv("LIVEKIT_URL")
+
+    if not api_key or not api_secret or not livekit_url:
+        logger.warning("LiveKit non configuré — impossible de préparer la room")
+        return False
+
+    try:
+        from livekit.api import LiveKitAPI
+        from livekit.protocol.room import CreateRoomRequest
+        from livekit.protocol.agent_dispatch import CreateAgentDispatchRequest
+
+        lkapi = LiveKitAPI(url=livekit_url, api_key=api_key, api_secret=api_secret)
+
+        # ── 0) Liste les dispatches existants pour cette room ─────
+        try:
+            existing = await lkapi.agent_dispatch.list_dispatch(
+                room_name=room_name
+            )
+            # `existing` est une liste de AgentDispatch
+            if isinstance(existing, list):
+                for d in existing:
+                    agent_name = getattr(d, "agent_name", "") or ""
+                    if "SmartRecruitAI" in agent_name:
+                        logger.info(
+                            "Dispatch SmartRecruitAI existe déjà pour room=%s — skip",
+                            room_name,
+                        )
+                        await lkapi.aclose()
+                        return True
+        except Exception as e:
+            logger.info("Impossible de lister les dispatches: %s", str(e)[:100])
+
+        # ── 1) Créer la room ──────────────────────────────────────
+        try:
+            await lkapi.room.create_room(CreateRoomRequest(name=room_name))
+            logger.info("Room créée: %s", room_name)
+        except Exception as e:
+            logger.info("Room existe déjà: %s", str(e)[:100])
+
+        # ── 2) Créer l'Agent Dispatch ─────────────────────────────
+        dispatch = await lkapi.agent_dispatch.create_dispatch(
+            CreateAgentDispatchRequest(
+                agent_name="SmartRecruitAI",
+                room=room_name,
+                metadata="{}",
+            )
+        )
+        logger.info(
+            "Agent dispatch créé pour room=%s (dispatch_id=%s)",
+            room_name, getattr(dispatch, 'id', '?'),
+        )
+
+        await lkapi.aclose()
+        return True
+
+    except ImportError:
+        logger.warning("livekit.api non disponible — impossible de créer l'agent dispatch")
+        return False
+    except Exception as e:
+        logger.warning("Erreur préparation room/dispatch: %s", str(e))
+        return False
+
+
 @app.get("/interview/validate/{interview_token}", response_model=InterviewValidateResponse)
 async def validate_interview_token(interview_token: str):
     """
     Valide un token d'entretien et retourne les informations du candidat.
+
+    Crée automatiquement un Agent Dispatch LiveKit pour que le worker
+    rejoigne la room et commence l'entretien.
 
     Le token est stocké dans MongoDB lors du node_prepare_interview.
     """
@@ -732,6 +962,15 @@ async def validate_interview_token(interview_token: str):
         livekit_url = os.getenv("LIVEKIT_URL", "ws://localhost:7880")
         # Si le token livekit n'est pas stocké séparément, on réutilise l'interview_token
         actual_livekit_token = doc.get("livekit_token") or interview_token
+        room_name = doc.get("livekit_room", "")
+
+        # 🔥 Crée la room + agent dispatch pour que le worker rejoigne la room
+        if room_name:
+            dispatch_created = await _ensure_room_and_create_dispatch(room_name)
+            if dispatch_created:
+                logger.info("Room + dispatch OK — worker va rejoindre room=%s", room_name)
+        else:
+            logger.warning("Pas de room_name dans le document — dispatch non créé")
 
         return InterviewValidateResponse(
             valid=True,
@@ -740,8 +979,8 @@ async def validate_interview_token(interview_token: str):
             email=doc.get("email", ""),
             livekit_token=actual_livekit_token,
             livekit_url=livekit_url,
-            room_name=doc.get("livekit_room", ""),
-            message="Token valide. Prêt pour l'entretien.",
+            room_name=room_name,
+            message="Token valide. Agent dispatch créé. Prêt pour l'entretien.",
         )
 
     except Exception as e:

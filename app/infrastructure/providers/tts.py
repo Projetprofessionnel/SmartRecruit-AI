@@ -1,4 +1,4 @@
-from livekit.agents import inference
+from livekit.plugins.cartesia import TTS
 
 
 def build_tts():
@@ -9,12 +9,12 @@ def build_tts():
     - Convertir le texte produit par le LLM en audio vocal pour le candidat.
     - C'est la "sortie" audible du système.
 
-    Note :
-    - On garde exactement les mêmes paramètres (modèle/voix/langue) pour
-      préserver le comportement existant et éviter toute régression.
+    Nécessite la variable d'environnement CARTESIA_API_KEY.
+
+    Modèle : Cartesia Sonic-3 — voix naturelle, faible latence, bon français.
     """
-    return inference.TTS(
-        model="cartesia/sonic-3",
+    return TTS(
+        model="sonic-3",
         voice="9626c31c-bec5-4cca-baa8-f8ba9e84c8bc",
         language="fr",
     )

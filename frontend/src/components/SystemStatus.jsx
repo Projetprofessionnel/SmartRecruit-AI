@@ -2,14 +2,82 @@ import { useState, useEffect, useCallback } from "react";
 
 const API_BASE = "http://localhost:8081";
 
+function StatusBadge({ connected, label, icon, colorOn }) {
+  const classes = {
+    mongodb: {
+      onIcon: "text-orange-500",
+      onDot: "text-orange-500",
+      onText: "text-orange-600",
+      offIcon: "text-gray-400",
+      offDot: "text-gray-400",
+      offText: "text-gray-500",
+    },
+    redis: {
+      onIcon: "text-red-500",
+      onDot: "text-red-500",
+      onText: "text-red-600",
+      offIcon: "text-gray-400",
+      offDot: "text-gray-400",
+      offText: "text-gray-500",
+    },
+    chromadb: {
+      onIcon: "text-purple-500",
+      onDot: "text-purple-500",
+      onText: "text-purple-600",
+      offIcon: "text-gray-400",
+      offDot: "text-gray-400",
+      offText: "text-gray-500",
+    },
+    livekit: {
+      onIcon: "text-blue-500",
+      onDot: "text-blue-500",
+      onText: "text-blue-600",
+      offIcon: "text-gray-400",
+      offDot: "text-gray-400",
+      offText: "text-gray-500",
+    },
+  };
+  const c = classes[colorOn] || {
+    onIcon: "text-emerald-500",
+    onDot: "text-emerald-500",
+    onText: "text-emerald-600",
+    offIcon: "text-gray-400",
+    offDot: "text-gray-400",
+    offText: "text-gray-500",
+  };
+  return (
+    <div className="bg-gray-50 rounded-lg p-4 border border-gray-100">
+      <div className="flex items-center gap-2 mb-2">
+        <i className={`fas fa-${icon} text-sm ${connected ? c.onIcon : c.offIcon}`} />
+        <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">
+          {label}
+        </span>
+      </div>
+      <div className="flex items-center gap-2">
+        <i className={`fas fa-circle text-[8px] ${connected ? c.onDot : c.offDot}`} />
+        <span className={`text-sm font-semibold ${connected ? c.onText : c.offText}`}>
+          {connected ? "Connecté" : "Déconnecté"}
+        </span>
+      </div>
+    </div>
+  );
+}
+
 export default function SystemStatus() {
   const [status, setStatus] = useState(null);
   const [loading, setLoading] = useState(true);
   const [pipelineRunning, setPipelineRunning] = useState(false);
   const [error, setError] = useState(null);
 
-  const fetchStatus = useCallback(async () => {
+  const fetchStatus = useCallback(async (withScan = false) => {
+    setLoading(true);
     try {
+      // Force un re-scan des dossiers data/ si demandé
+      if (withScan) {
+        try {
+          await fetch(`${API_BASE}/system/refresh-scan`, { method: "POST" });
+        } catch { /* non bloquant */ }
+      }
       const res = await fetch(`${API_BASE}/system/status`);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const data = await res.json();
@@ -22,14 +90,26 @@ export default function SystemStatus() {
     }
   }, []);
 
+  // Chargement initial unique au montage du composant
   useEffect(() => {
-    const timer = setTimeout(() => fetchStatus(), 0);
-    const interval = setInterval(() => fetchStatus(), 5000);
-    return () => {
-      clearTimeout(timer);
-      clearInterval(interval);
-    };
-  }, [fetchStatus]);
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${API_BASE}/system/status`);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        if (!cancelled) {
+          setStatus(data);
+          setError(null);
+        }
+      } catch (err) {
+        if (!cancelled) setError(err.message);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   const handleLaunch = (e) => {
     if (e) e.preventDefault();
@@ -80,22 +160,42 @@ export default function SystemStatus() {
           <div className="w-9 h-9 rounded-lg bg-emerald-50 flex items-center justify-center">
             <i className="fas fa-sliders-h text-emerald-600 text-sm" />
           </div>
-          <h2 className="text-lg font-bold text-gray-900 tracking-tight">
-            Panneau de Contrôle
+          <h2 className="text-xl font-bold text-gray-900 tracking-tight">
+            INTERFACE DE CONTROLE DES OPERATIONS
           </h2>
         </div>
         <button
           type="button"
-          onClick={fetchStatus}
-          className="w-8 h-8 rounded-lg hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors flex items-center justify-center"
-          title="Rafraîchir"
+          onClick={() => fetchStatus(true)}
+          disabled={loading}
+          className={`w-8 h-8 rounded-lg transition-colors flex items-center justify-center ${
+            loading
+              ? "text-gray-300 cursor-not-allowed"
+              : "hover:bg-gray-100 text-gray-400 hover:text-gray-600"
+          }`}
+          title="Rafraîchir les statistiques"
         >
-          <i className="fas fa-sync-alt text-xs" />
+          <i className={`fas fa-sync-alt text-xs ${loading ? "animate-spin" : ""}`} />
         </button>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-6">
-        <div className="bg-gray-50 rounded-lg p-4 border border-gray-100">
+      {/* Statut global */}
+      <div className="mb-6 flex items-center gap-3 bg-gray-50 rounded-lg px-4 py-3 border border-gray-100">
+        <i
+          className={`fas fa-${
+            status?.status === "ready" ? "check-circle text-emerald-500" : "exclamation-triangle text-amber-500"
+          }`}
+        />
+        <span className={`text-sm font-bold ${
+          status?.status === "ready" ? "text-emerald-700" : "text-amber-700"
+        }`}>
+          {status?.status === "ready" ? "Tous les services sont opérationnels" : "Certains services sont indisponibles"}
+        </span>
+      </div>
+
+      {/* Ligne 1 : Données */}
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 mb-4">
+          <div className="bg-gray-50 rounded-lg p-4 border border-gray-100">
           <div className="flex items-center gap-2 mb-2">
             <i className="fas fa-file-alt text-emerald-500 text-sm" />
             <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">
@@ -105,15 +205,9 @@ export default function SystemStatus() {
           <p className="text-3xl font-black text-gray-900">
             {status?.cv_count ?? 0}
           </p>
-          {status?.cv_files?.length > 0 && (
-            <div className="mt-2 space-y-0.5">
-              {status.cv_files.map((f, i) => (
-                <p key={i} className="text-xs text-gray-400 truncate">
-                  {f}
-                </p>
-              ))}
-            </div>
-          )}
+          <p className="text-xs text-gray-400 mt-0.5">
+            document(s) trouvé(s)
+          </p>
         </div>
 
         <div className="bg-gray-50 rounded-lg p-4 border border-gray-100">
@@ -125,46 +219,66 @@ export default function SystemStatus() {
           </div>
           {status?.jd_count > 0 ? (
             <>
-              <p className="text-sm font-semibold text-gray-900 truncate">
-                {status.jd_files[0]}
+              <p className="text-3xl font-black text-gray-900">
+                {status.jd_count}
               </p>
               <p className="text-xs text-gray-400 mt-0.5">
-                {status.jd_count} fichier(s)
+                fiche(s) de poste trouvée(s)
               </p>
             </>
           ) : (
-            <p className="text-sm text-gray-400 italic">Aucune fiche</p>
+            <>
+              <p className="text-3xl font-black text-gray-300">0</p>
+              <p className="text-xs text-gray-400 mt-0.5">Aucune fiche détectée</p>
+            </>
           )}
         </div>
 
         <div className="bg-gray-50 rounded-lg p-4 border border-gray-100">
           <div className="flex items-center gap-2 mb-2">
-            <i className="fas fa-database text-orange-500 text-sm" />
+            <i className="fas fa-microchip text-blue-500 text-sm" />
             <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">
-              Base de données
+              Workers IA
             </span>
           </div>
-          <div className="flex items-center gap-2">
-            <i
-              className={`fas fa-circle text-[8px] ${
-                status?.status === "degraded"
-                  ? "text-red-500"
-                  : "text-emerald-500"
-              }`}
-            />
-            <span
-              className={`text-sm font-semibold ${
-                status?.status === "degraded"
-                  ? "text-red-600"
-                  : "text-emerald-600"
-              }`}
-            >
-              {status?.status === "degraded" ? "Déconnecté" : "Connecté"}
-            </span>
-          </div>
+          <p className="text-3xl font-black text-gray-900">
+            {status?.workers_registered ?? 0}
+          </p>
+          <p className="text-xs text-gray-400 mt-0.5">
+            agent(s) LiveKit enregistré(s)
+          </p>
         </div>
       </div>
 
+      {/* Ligne 2 : Connexions */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
+        <StatusBadge
+          connected={status?.mongodb_connected}
+          label="MongoDB"
+          icon="database"
+          colorOn="orange"
+        />
+        <StatusBadge
+          connected={status?.redis_connected}
+          label="Redis"
+          icon="database"
+          colorOn="red"
+        />
+        <StatusBadge
+          connected={status?.chromadb_connected}
+          label="ChromaDB"
+          icon="database"
+          colorOn="purple"
+        />
+        <StatusBadge
+          connected={status?.livekit_connected}
+          label="LiveKit Cloud"
+          icon="cloud"
+          colorOn="blue"
+        />
+      </div>
+
+      {/* Boutons pipeline */}
       <div className="flex flex-wrap gap-3">
         <button
           type="button"

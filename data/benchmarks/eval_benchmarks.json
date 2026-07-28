@@ -1,0 +1,142 @@
+[
+  {
+    "id": "bench-001",
+    "question": "Pouvez-vous me parler de votre expérience avec les modèles de machine learning en production ?",
+    "reference_answer": "J'ai déployé plusieurs modèles ML en production. Mon approche consiste d'abord à prototyper avec scikit-learn pour valider la faisabilité, puis à industrialiser avec des pipelines MLflow. J'utilise Docker pour la conteneurisation et Kubernetes pour l'orchestration. J'ai mis en place un monitoring avec Prometheus pour détecter la dérive des modèles (data drift / concept drift). La gestion des versions des modèles se fait via DVC et le registre MLflow.",
+    "scores": {
+      "score_pertinence": 9.0,
+      "score_clarte": 8.5,
+      "score_coherence": 9.0,
+      "score_maitrise_technique": 9.5,
+      "score_soft_skills": 7.0,
+      "score_argumentation": 8.5
+    },
+    "justification": "Réponse complète et structurée couvrant le cycle ML complet (prototypage → industrialisation → monitoring). Vocabulaire technique précis (data drift, concept drift, DVC). Démontre une expérience concrète en production."
+  },
+  {
+    "id": "bench-002",
+    "question": "Comment gérez-vous les conflits au sein d'une équipe projet ?",
+    "reference_answer": "Je privilégie une approche proactive : j'organise des réunions de rétrospective régulières pour identifier les tensions avant qu'elles ne s'aggravent. En cas de conflit, j'écoute chaque partie séparément, puis je facilite une discussion constructive où chacun exprime son point de vue. Je cherche un compromis aligné sur les objectifs du projet plutôt que sur des positions personnelles. Si nécessaire, j'implique le management pour une médiation formelle.",
+    "scores": {
+      "score_pertinence": 8.5,
+      "score_clarte": 8.0,
+      "score_coherence": 8.5,
+      "score_maitrise_technique": 5.0,
+      "score_soft_skills": 9.5,
+      "score_argumentation": 8.0
+    },
+    "justification": "Excellente démonstration de soft skills : écoute active, médiation, approche structurée. Réponse nuancée avec des actions concrètes (rétrospectives, entretiens séparés). Le score technique est bas car la question ne porte pas sur des compétences techniques."
+  },
+  {
+    "id": "bench-003",
+    "question": "Expliquez la différence entre une jointure INNER et une jointure LEFT en SQL, avec un exemple.",
+    "reference_answer": "Une jointure INNER ne retourne que les enregistrements qui ont une correspondance dans les deux tables. Une jointure LEFT retourne tous les enregistrements de la table de gauche, même s'il n'y a pas de correspondance dans la table de droite. Par exemple : si j'ai une table 'clients' et une table 'commandes', INNER JOIN me donnera uniquement les clients qui ont passé au moins une commande, tandis que LEFT JOIN me donnera tous les clients, avec des NULL pour ceux sans commande.",
+    "scores": {
+      "score_pertinence": 9.0,
+      "score_clarte": 9.5,
+      "score_coherence": 9.0,
+      "score_maitrise_technique": 8.5,
+      "score_soft_skills": 5.0,
+      "score_argumentation": 7.0
+    },
+    "justification": "Explication claire et pédagogique avec un exemple concret immédiatement compréhensible. La distinction entre les deux types de jointure est bien marquée. Score soft skills neutre car question purement technique."
+  },
+  {
+    "id": "bench-004",
+    "question": "Décrivez votre méthodologie de gestion de projet préférée et pourquoi.",
+    "reference_answer": "J'utilise Scrum avec des cycles de 2 semaines, adapté à notre contexte. Je trouve que les cérémonies Scrum (daily standup, sprint planning, review, rétrospective) apportent un cadre qui équilibre flexibilité et rigueur. J'adapte la méthodologie selon l'équipe : avec des juniors, je suis plus strict sur les processus, avec des seniors, je laisse plus d'autonomie sur la répartition des tâches. L'important est que la méthode serve l'équipe, pas l'inverse.",
+    "scores": {
+      "score_pertinence": 8.0,
+      "score_clarte": 8.5,
+      "score_coherence": 8.0,
+      "score_maitrise_technique": 7.5,
+      "score_soft_skills": 9.0,
+      "score_argumentation": 9.0
+    },
+    "justification": "Bonne connaissance de Scrum démontrée avec des nuances d'adaptation selon l'équipe. L'approche 'la méthode sert l'équipe' montre de la maturité. Argumentation solide avec justification des choix."
+  },
+  {
+    "id": "bench-005",
+    "question": "Comment optimiser une requête SQL lente ? Donnez un exemple concret.",
+    "reference_answer": "Pour optimiser une requête lente, je commence par exécuter EXPLAIN ANALYZE pour identifier le goulot d'étranglement. Les optimisations courantes incluent : l'ajout d'index sur les colonnes utilisées dans WHERE et JOIN, la réduction des colonnes sélectionnées (éviter SELECT *), l'utilisation de requêtes paginées avec LIMIT/OFFSET, et la réécriture de sous-requêtes en JOIN quand c'est pertinent. Par exemple, pour une table de 10M lignes, un index sur customer_id a réduit le temps d'une requête de 12s à 30ms.",
+    "scores": {
+      "score_pertinence": 9.0,
+      "score_clarte": 9.0,
+      "score_coherence": 8.5,
+      "score_maitrise_technique": 9.5,
+      "score_soft_skills": 5.0,
+      "score_argumentation": 8.5
+    },
+    "justification": "Réponse très technique et précise. EXPLAIN ANALYZE montre une bonne maîtrise des outils. L'exemple chiffré (12s → 30ms) rend la réponse crédible et concrète. Chaque optimisation est expliquée avec son cas d'usage."
+  },
+  {
+    "id": "bench-006",
+    "question": "Avez-vous déjà travaillé sur un projet complexe impliquant plusieurs parties prenantes ? Comment avez-vous géré les priorités contradictoires ?",
+    "reference_answer": "Sur mon dernier projet de migration cloud, nous avions 4 parties prenantes avec des priorités différentes : la DSI voulait une migration rapide, les équipes produit voulaient zéro downtime, la finance voulait minimiser les coûts, et la conformité exigeait certaines certifications. J'ai mis en place une matrice de priorisation collaborative et organisé des ateliers de compromis. Nous avons adopté une approche par phases : d'abord les applications non critiques pour valider le processus, puis les applications métier avec des fenêtres de maintenance planifiées et communiquées 3 semaines à l'avance.",
+    "scores": {
+      "score_pertinence": 9.5,
+      "score_clarte": 9.0,
+      "score_coherence": 9.0,
+      "score_maitrise_technique": 7.5,
+      "score_soft_skills": 9.5,
+      "score_argumentation": 9.5
+    },
+    "justification": "Réponse exceptionnelle : cadre clair (4 parties prenantes nommées), solution concrète (matrice de priorisation, ateliers), exécution par phases. Démontre à la fois compétences techniques et relationnelles. Le niveau de détail et la structure narrative sont remarquables."
+  },
+  {
+    "id": "bench-007",
+    "question": "Qu'est-ce que le principe SOLID ? Expliquez les 5 principes avec des exemples.",
+    "reference_answer": "SOLID est un acronyme pour 5 principes de conception orientée objet : S - Single Responsibility : chaque classe a une seule responsabilité (ex: une classe ReportGenerator ne devrait pas aussi gérer l'envoi d'emails). O - Open/Closed : les classes sont ouvertes à l'extension mais fermées à la modification. L - Liskov Substitution : une sous-classe doit pouvoir remplacer sa classe parent sans casser le programme. I - Interface Segregation : préférer des interfaces spécifiques plutôt qu'une interface générale. D - Dependency Inversion : dépendre d'abstractions, pas d'implémentations concrètes. Ces principes rendent le code plus maintenable et testable.",
+    "scores": {
+      "score_pertinence": 9.0,
+      "score_clarte": 9.5,
+      "score_coherence": 9.0,
+      "score_maitrise_technique": 9.5,
+      "score_soft_skills": 5.0,
+      "score_argumentation": 8.0
+    },
+    "justification": "Définition claire et exhaustive des 5 principes avec explications et exemples concrets. Démontre une solide compréhension de l'architecture logicielle. Score soft skills bas car question purement technique."
+  },
+  {
+    "id": "bench-008",
+    "question": "Comment vous tenez-vous informé des dernières avancées technologiques dans votre domaine ?",
+    "reference_answer": "J'ai plusieurs canaux : je suis une veille technologique via RSS (feeds des blogs de référence, Medium, Dev.to), je participe à des conférences (PyCon, DevOps D-Day) en ligne et en présentiel, et je contribue à des projets open source sur GitHub ce qui me permet de voir les pratiques émergentes. En interne, j'anime un Tech Lunch mensuel où on partage les découvertes. Je suis aussi des formations sur Coursera pour approfondir des sujets spécifiques.",
+    "scores": {
+      "score_pertinence": 8.5,
+      "score_clarte": 8.0,
+      "score_coherence": 8.0,
+      "score_maitrise_technique": 6.5,
+      "score_soft_skills": 9.0,
+      "score_argumentation": 7.5
+    },
+    "justification": "Approche multi-canal bien structurée. La mention de l'animation d'un Tech Lunch montre un leadership et un partage de connaissances au-delà du simple apprentissage passif. Réponse équilibrée entre apprentissage individuel et collectif."
+  },
+  {
+    "id": "bench-009",
+    "question": "Comment abordez-vous la gestion des erreurs dans une application backend ?",
+    "reference_answer": "J'adopte une approche en couches : au niveau du contrôleur, un middleware global catch-all qui retourne des réponses structurées (code HTTP, message, stack trace en dev). Au niveau service, je lève des exceptions métier personnalisées (UserNotFoundError, PaymentFailedError) plutôt que des exceptions génériques. Au niveau repository/data, je gère les erreurs de connexion et de timeout avec des retry policies. Je centralise le logging avec Sentry pour la production, et je m'assure que toutes les erreurs sont tracées avec un correlation ID pour faciliter le debugging.",
+    "scores": {
+      "score_pertinence": 9.0,
+      "score_clarte": 8.5,
+      "score_coherence": 8.5,
+      "score_maitrise_technique": 9.5,
+      "score_soft_skills": 6.0,
+      "score_argumentation": 8.5
+    },
+    "justification": "Approche systématique et professionnelle de la gestion des erreurs. Les mentions de middleware, exceptions métier, retry policies, Sentry et correlation ID montrent une expérience backend solide. Structure claire par couches."
+  },
+  {
+    "id": "bench-010",
+    "question": "Parlez-moi d'un échec professionnel que vous avez vécu et ce que vous en avez appris.",
+    "reference_answer": "Lors de mon premier déploiement majeur, j'ai poussé une mise à jour directement en production sans rollback planifié, ce qui a causé 30 minutes d'indisponibilité. J'ai immédiatement informé les parties prenantes, corrigé le problème en rollbackant la version précédente, et j'ai mis en place des processus : déploiement canary avec progression 10%-25%-50%-100%, tests automatisés dans la CI/CD, et un runbook d'incident détaillé. Cet incident m'a appris que la robustesse d'un système ne vient pas de l'absence d'erreurs mais de la capacité à les détecter et les corriger rapidement.",
+    "scores": {
+      "score_pertinence": 9.5,
+      "score_clarte": 9.0,
+      "score_coherence": 9.5,
+      "score_maitrise_technique": 8.0,
+      "score_soft_skills": 9.5,
+      "score_argumentation": 9.5
+    },
+    "justification": "Réponse exemplaire : échec concret et honnête, responsabilité assumée, mesure corrective immédiate, améliorations systématiques mises en place. La leçon tirée montre une vraie maturité professionnelle. Structure narrative parfaite pour une question d'échec."
+  }
+]

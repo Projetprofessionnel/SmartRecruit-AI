@@ -17,16 +17,17 @@ const INITIAL_NODE_STATUS = {
 };
 
 const STATUS_CONFIG = {
-  waiting: { icon: "far fa-circle", color: "text-gray-300", bg: "bg-gray-50", border: "border-gray-200" },
-  running: { icon: "fas fa-spinner fa-spin", color: "text-blue-500", bg: "bg-blue-50", border: "border-blue-200" },
-  completed: { icon: "fas fa-check-circle", color: "text-emerald-500", bg: "bg-emerald-50", border: "border-emerald-200" },
-  rejected: { icon: "fas fa-times-circle", color: "text-red-500", bg: "bg-red-50", border: "border-red-200" },
-  error: { icon: "fas fa-exclamation-circle", color: "text-red-500", bg: "bg-red-50", border: "border-red-200" },
+  waiting:    { icon: "far fa-circle",               cardCls: "border-gray-200 bg-gray-50 text-gray-300",         iconCls: "text-gray-300" },
+  runningBlue:{ icon: "fas fa-spinner fa-spin",       cardCls: "border-blue-300 bg-blue-50 text-blue-500",         iconCls: "text-blue-500" },
+  running:    { icon: "fas fa-spinner fa-spin",       cardCls: "border-amber-300 bg-amber-50 text-amber-500",     iconCls: "text-amber-500" },
+  completed:  { icon: "fas fa-check-circle",          cardCls: "border-emerald-200 bg-emerald-50 text-emerald-500", iconCls: "text-emerald-500" },
+  rejected:   { icon: "fas fa-times-circle",          cardCls: "border-red-200 bg-red-50 text-red-500",           iconCls: "text-red-500" },
+  error:      { icon: "fas fa-exclamation-circle",    cardCls: "border-red-200 bg-red-50 text-red-500",           iconCls: "text-red-500" },
 };
 
 const NODE_ICONS = {
-  node_sourcing: "fas fa-search",
-  node_matching: "fas fa-chart-bar",
+  node_sourcing: "fas fa-file-alt",
+  node_matching: "fas fa-code-compare",
   node_prepare_interview: "fas fa-video",
   node_evaluation: "fas fa-brain",
 };
@@ -34,6 +35,7 @@ const NODE_ICONS = {
 const STATUS_LABELS = {
   waiting: "En attente",
   running: "En cours...",
+  runningBlue: "En cours...",
   completed: "Validé",
   rejected: "Rejeté",
   error: "Erreur",
@@ -46,6 +48,7 @@ export default function LangGraphVisualizer() {
   const [pipelineActive, setPipelineActive] = useState(false);
   const logEndRef = useRef(null);
   const abortRef = useRef(null);
+  const sourcingTimerRef = useRef(null);
 
   const addLog = useCallback((message, type = "info") => {
     const timestamp = new Date().toLocaleTimeString("fr-FR", {
@@ -61,7 +64,6 @@ export default function LangGraphVisualizer() {
   }, [logs]);
 
   const resetPipeline = useCallback(() => {
-    setNodeStatus(INITIAL_NODE_STATUS);
     setPipelineActive(false);
     setIsConnected(false);
   }, []);
@@ -75,14 +77,32 @@ export default function LangGraphVisualizer() {
             "system"
           );
           addLog(`Fiche de poste: ${data.job_description}`, "info");
-          setNodeStatus(INITIAL_NODE_STATUS);
+          // Bleu immédiat pour que l'utilisateur voie la transition
+          setNodeStatus((prev) => ({ ...prev, node_sourcing: "runningBlue" }));
+          // Reset les autres noeuds
+          setNodeStatus((prev) => ({ ...prev,
+            node_matching: "waiting",
+            node_prepare_interview: "waiting",
+            node_evaluation: "waiting",
+          }));
           break;
 
         case "node_sourcing":
           if (data.status === "running") {
-            setNodeStatus((prev) => ({ ...prev, node_sourcing: "running" }));
+            // Annule l'ancien timer si existant
+            if (sourcingTimerRef.current) clearTimeout(sourcingTimerRef.current);
+            // Passe en orange après 800ms pour que le bleu soit bien visible
+            sourcingTimerRef.current = setTimeout(() => {
+              setNodeStatus((prev) => ({ ...prev, node_sourcing: "running" }));
+              sourcingTimerRef.current = null;
+            }, 800);
             addLog(`Sourcing: ${data.cv}`, "info");
           } else if (data.status === "completed") {
+            // Annule le timer orange pour ne pas override "completed"
+            if (sourcingTimerRef.current) {
+              clearTimeout(sourcingTimerRef.current);
+              sourcingTimerRef.current = null;
+            }
             setNodeStatus((prev) => ({ ...prev, node_sourcing: "completed" }));
             addLog(`Sourcing terminé — ${data.nom} (${data.email})`, "success");
             window.dispatchEvent(
@@ -91,6 +111,11 @@ export default function LangGraphVisualizer() {
               })
             );
           } else if (data.status === "error") {
+            // Annule le timer orange pour ne pas override "error"
+            if (sourcingTimerRef.current) {
+              clearTimeout(sourcingTimerRef.current);
+              sourcingTimerRef.current = null;
+            }
             setNodeStatus((prev) => ({ ...prev, node_sourcing: "error" }));
             addLog(`Sourcing échoué: ${data.error}`, "error");
           }
@@ -136,7 +161,18 @@ export default function LangGraphVisualizer() {
           break;
 
         case "complete":
-          addLog(`Pipeline terminé avec succès`, "system");
+          if (data.has_errors) {
+            const errorCount = data.errors ? data.errors.length : 1;
+            addLog(
+              `Pipeline terminé avec ${errorCount} erreur(s)`,
+              "warn"
+            );
+            data.errors.forEach((err) => {
+              addLog(`  ${err.cv} : ${err.error}`, "error");
+            });
+          } else {
+            addLog(`Pipeline terminé avec succès`, "system");
+          }
           resetPipeline();
           window.dispatchEvent(new CustomEvent("pipeline:complete"));
           break;
@@ -257,10 +293,10 @@ export default function LangGraphVisualizer() {
       <div className="flex items-center justify-between mb-6">
         <div className="flex items-center gap-3">
           <div className="w-9 h-9 rounded-lg bg-amber-50 flex items-center justify-center">
-            <i className="fas fa-project-diagram text-amber-600 text-sm" />
+            <i className="fas fa-arrows-alt-v text-amber-600 text-sm" />
           </div>
           <h2 className="text-lg font-bold text-gray-900 tracking-tight">
-            Suivi du Graphe en Temps Réel
+            Suivi du Flux en Temps Réel
           </h2>
         </div>
         {isConnected && (
@@ -279,10 +315,10 @@ export default function LangGraphVisualizer() {
           return (
             <div
               key={node.id}
-              className={`relative rounded-xl border-2 p-4 transition-all duration-300 ${config.bg} ${config.border}`}
+              className={`relative rounded-xl border-2 p-4 transition-all duration-300 ${config.cardCls}`}
             >
               <div className="flex items-center gap-3">
-                <i className={`${NODE_ICONS[node.id]} text-base ${config.color}`} />
+                <i className={`${NODE_ICONS[node.id]} text-base ${config.iconCls}`} />
                 <div className="flex-1 min-w-0">
                   <p className="font-bold text-gray-900 text-sm">{node.label}</p>
                   <div className="flex items-center gap-1.5 mt-1">

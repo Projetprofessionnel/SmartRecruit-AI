@@ -68,9 +68,17 @@ async def run_sourcing_and_semantic_matching_pipeline(
                 "uuid": str(candidat_uuid),
                 "nom": nom,
                 "email": email,
-                "telephone": None,
+                "telephone": structured.telephone,
                 "cv_url": candidate_cv_url,
                 "competences": competences,
+                "profil": structured.profil,
+                "experience_years": structured.experience_years,
+                "diplomes": structured.diplomes,
+                "certifications": structured.certifications,
+                "langues": structured.langues,
+                "centres_interet": structured.centres_interet,
+                "localisation": structured.localisation,
+                "experiences": structured.experiences,
                 "created_at": datetime.now(timezone.utc),
                 "evaluations": [],
             })
@@ -84,17 +92,28 @@ async def run_sourcing_and_semantic_matching_pipeline(
             else:
                 # Retro-compatibilité : si pas de champ uuid, on en génère un et on met à jour
                 candidat_uuid = uuid.uuid4()
-                await db.candidats.update_one(
-                    {"_id": candidat_oid},
-                    {"$set": {"uuid": str(candidat_uuid)}},
-                )
-            # Si cv_url fourni et champ vide => on complète
-            if candidate_cv_url and not existing.get("cv_url"):
-                await db.candidats.update_one(
-                    {"_id": candidat_oid},
-                    {"$set": {"cv_url": candidate_cv_url}},
-                )
-            logger.info("Candidat existant trouvé: %s (%s) _id=%s", nom, email, candidat_oid)
+            # Mise à jour complète de tous les champs extraits par Gemini
+            update_fields = {
+                "uuid": str(candidat_uuid),
+                "nom": nom,
+                "email": email,
+                "telephone": structured.telephone,
+                "competences": competences,
+                "profil": structured.profil,
+                "experience_years": structured.experience_years,
+                "diplomes": structured.diplomes,
+                "certifications": structured.certifications,
+                "langues": structured.langues,
+                "centres_interet": structured.centres_interet,
+                "localisation": structured.localisation,
+                "experiences": structured.experiences,
+                "cv_url": candidate_cv_url,
+            }
+            await db.candidats.update_one(
+                {"_id": candidat_oid},
+                {"$set": update_fields},
+            )
+            logger.info("Candidat existant mis à jour: %s (%s) _id=%s", nom, email, candidat_oid)
 
     except Exception as e:
         logger.error("MongoDB candidate upsert failed: %s", str(e))

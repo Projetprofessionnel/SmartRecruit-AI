@@ -21,7 +21,7 @@ class RecruitmentState(TypedDict):
       cv_text            – Texte brut du CV (extrait du PDF)
       job_description    – Texte de la fiche de poste
       matching_score     – Score de similarité cosinus [0.0 – 1.0]
-      is_shortlisted     – True si matching_score >= 0.60
+      is_shortlisted     – True si matching_score >= 0.50
       room_name          – Nom de la salle LiveKit pour l'entretien vocal
       livekit_token      – Jeton JWT LiveKit généré pour le candidat
       transcript         – Transcription de l'entretien vocal

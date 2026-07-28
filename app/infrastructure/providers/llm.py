@@ -1,4 +1,4 @@
-from livekit.agents import inference
+from livekit.plugins.openai import LLM
 
 
 def build_llm():
@@ -7,17 +7,13 @@ def build_llm():
 
     Rôle dans le pipeline :
     - STT convertit la voix en texte
-    - LLM prend ce texte + le system prompt (et éventuellement l’historique)
-      pour produire une réponse “parlée” (pas trop longue, une question à la fois)
+    - LLM prend ce texte + le system prompt (et éventuellement l'historique)
+      pour produire une réponse "parlée" (pas trop longue, une question à la fois)
     - ensuite la TTS convertit la réponse texte en audio
 
-    Pourquoi c’est important ici :
-    - on ne touche pas aux règles d’entretien : elles sont portées par le prompt
-      (cf. RecruteurAgent)
-    - ce module se limite à renvoyer un LLM configuré
+    Nécessite la variable d'environnement OPENAI_API_KEY.
 
-    Note :
-    - On conserve le même modèle que l’implémentation actuelle pour éviter
-      toute régression de comportement (style de réponse, latence, etc.).
+    Modèle : GPT-5.3 (dernier) — bonne qualité de réponse, latence raisonnable
+    pour un flux vocal.
     """
-    return inference.LLM(model="openai/gpt-5.3-chat-latest")
+    return LLM(model="gpt-5.3-chat-latest")

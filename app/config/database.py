@@ -2,9 +2,15 @@
 Configuration MongoDB via Motor (driver asynchrone officiel).
 
 Fournit :
-- Un client Motor global initialisé au démarrage.
+- Un client Motor global initialisé au démarrage (SINGLETON strict).
 - Une fonction asynchrone get_db() pour l'injection dans FastAPI et les agents.
 - La création automatique des index essentiels (email unique, date_entretien).
+
+IMPORTANT — Pool de connexions :
+  Par défaut, AsyncIOMotorClient crée un pool de 100 connexions (maxPoolSize=100).
+  Cela provoque "énormément de connexions MongoDB ouvertes/fermées en boucle"
+  dans chaque processus. On configure explicitement maxPoolSize=1 (connexion unique)
+  et minPoolSize=0 (pas de connexion idle persistante en dehors des opérations).
 """
 from __future__ import annotations
 
@@ -27,32 +33,58 @@ if _env_path.exists():
 MONGODB_URI = os.getenv("MONGODB_URI", "mongodb://root:example@mongodb:27017/recrutement?authSource=admin")
 
 # Le nom de la base est extrait de l'URI (dernier segment avant ?), ou "recrutement" par défaut.
-# Exemple : mongodb://.../recrutement?authSource=admin -> recrutement
 _db_name = "recrutement"
 if "//" in MONGODB_URI:
     path_part = MONGODB_URI.rsplit("/", 1)[-1]
     _db_name = path_part.split("?")[0] or _db_name
 
+# ── Singleton du client Motor ─────────────────────────────────────
+# CRITIQUE : ne JAMAIS réassigner _client à None après initialisation.
+# Le pool de connexions est limité à 1 pour éviter la multiplication
+# des connexions MongoDB. maxPoolSize=1 signifie qu'une seule connexion
+# est conservée et réutilisée pour toutes les opérations.
+# ──────────────────────────────────────────────────────────────────
 _client: AsyncIOMotorClient | None = None
 _db: AsyncIOMotorDatabase | None = None
 
 
 def get_motor_client() -> AsyncIOMotorClient:
-    """Retourne le client Motor global (le crée si nécessaire)."""
+    """Retourne le client Motor global (le crée UNE SEULE fois au premier appel)."""
     global _client
     if _client is None:
-        _client = AsyncIOMotorClient(MONGODB_URI)
-        logger.info("Motor client created for MongoDB.")
+        # TLS activé uniquement pour les connexions distantes (Atlas / mongodb+srv)
+        use_tls = MONGODB_URI.startswith("mongodb+srv://") or "tls=true" in MONGODB_URI
+
+        kwargs: dict = {
+            # Pool réduit à 1 connexion pour éviter la multiplication des connexions
+            "maxPoolSize": 1,
+            "minPoolSize": 0,
+            # Timeouts pour éviter les connexions fantômes
+            "serverSelectionTimeoutMS": 5000,
+            "connectTimeoutMS": 5000,
+            "socketTimeoutMS": 30000,
+            # Heartbeat toutes les 30s (vs 10s par défaut) pour réduire le trafic
+            "heartbeatFrequencyMS": 30000,
+        }
+
+        if use_tls:
+            import certifi
+            kwargs.update(tls=True, tlsCAFile=certifi.where())
+
+        _client = AsyncIOMotorClient(MONGODB_URI, **kwargs)
+        logger.info(
+            "Motor client created for MongoDB (pool=1, TLS=%s).", use_tls,
+        )
     return _client
 
 
 def get_database() -> AsyncIOMotorDatabase:
-    """Retourne l'instance de base de données (la crée si nécessaire)."""
+    """Retourne l'instance de base de données (SINGLETON, créée une seule fois)."""
     global _db
     if _db is None:
         client = get_motor_client()
         _db = client[_db_name]
-        logger.info("Motor database instance acquired: %s", _db_name)
+        logger.debug("Motor database instance acquired: %s", _db_name)
     return _db
 
 
@@ -77,16 +109,14 @@ async def create_indexes() -> None:
     """
     db = get_database()
     try:
-        # Index unique sur email dans la collection candidats
         await db.candidats.create_index("email", unique=True, name="idx_candidats_email_unique")
         logger.info("Index unique créé/vérifié : candidats.email")
     except Exception as e:
         logger.error("Échec création index candidats.email : %s", str(e))
 
     try:
-        # Index sur date_entretien pour le tri rapide des évaluations
         await db.candidats.create_index(
-            "evaluations.date_entretien", name="idx_evaluations_date_entretien"
+            "evaluations.date_entretien", name="idx_evaluations_date_entretien",
         )
         logger.info("Index créé/vérifié : candidats.evaluations.date_entretien")
     except Exception as e:
@@ -94,7 +124,13 @@ async def create_indexes() -> None:
 
 
 async def close_db() -> None:
-    """Ferme proprement le client Motor (à appeler au shutdown)."""
+    """
+    Ferme proprement le client Motor (à appeler UNE SEULE fois au shutdown).
+
+    NOTE : après cet appel, le module redevient réinitialisable (lazy).
+    En production normale (pas de test), close_db ne devrait être appelée
+    qu'au shutdown global de l'application, pas entre chaque requête.
+    """
     global _client, _db
     if _client is not None:
         _client.close()

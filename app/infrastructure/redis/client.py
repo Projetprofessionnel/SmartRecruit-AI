@@ -37,11 +37,18 @@ def build_redis_client() -> Redis:
     Fabrique et retourne un client Redis asynchrone.
 
     - On utilise redis.asyncio pour éviter de bloquer l'agent (latence).
-    - Ici on ne “connecte” pas explicitement : la connexion est gérée lors des opérations async.
-    - Le code d’appel (dans app/main.py) gère les try/except pour fallback si Redis est KO.
+    - Paramètres robustes : keepalive, timeout, retry, healthcheck.
+    - Ici on ne "connecte" pas explicitement : la connexion est gérée lors des opérations async.
     """
     redis_url = get_redis_url()
 
-    # decode_responses=True => on récupère des str directement (pas des bytes)
-    # ce qui simplifie le JSON et évite des conversions inutiles.
-    return Redis.from_url(redis_url, decode_responses=True)
+    return Redis.from_url(
+        redis_url,
+        decode_responses=True,
+        socket_keepalive=True,
+        socket_connect_timeout=5,
+        socket_timeout=10,
+        retry_on_timeout=True,
+        health_check_interval=30,
+        max_connections=20,
+    )

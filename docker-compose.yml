@@ -12,8 +12,10 @@ services:
       - .env
     command: python -m entrypoints.worker start
     depends_on:
-      - mongodb
-      - redis
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     environment:
       - LIVEKIT_URL=${LIVEKIT_URL}
       - LIVEKIT_API_KEY=${LIVEKIT_API_KEY}
@@ -48,6 +50,25 @@ services:
       - "8000:8000"
     depends_on:
       - mongodb
+    networks:
+      - internal
+
+  # API Orchestrator (pipeline LangGraph, statut système, tokens LiveKit)
+  orchestrator-api:
+    build: .
+    container_name: smartrecrut-ai-orchestrator
+    volumes:
+      - .:/app
+    env_file:
+      - .env
+    command: uvicorn app.api.main:app --host 0.0.0.0 --port 8081 --reload
+    ports:
+      - "8081:8081"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
     networks:
       - internal
 

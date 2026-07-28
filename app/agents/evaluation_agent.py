@@ -1,0 +1,641 @@
+"""
+Agent d'évaluation RAG Few-Shot pour les entretiens candidats.
+
+Abandonne le modèle supervisé classique (CustomMLEvaluator) au profit d'une
+approche RAG Few-Shot avec ChromaDB :
+
+1. Pour chaque échange Q/R de la transcription LiveKit, recherche sémantiquement
+   les 3 cas étalonnés les plus similaires dans ChromaDB (collection eval_benchmarks).
+2. Injecte ces cas dans le prompt du LLM comme exemples d'étalonnage Few-Shot.
+3. Le LLM évalue la réponse du candidat en la comparant aux références,
+   attribue les scores sur 6 critères et justifie sa décision.
+4. Agrège les notes de chaque question, calcule les moyennes globales
+   et enregistre la synthèse dans MongoDB.
+
+Flux appelant :
+  evaluate_interview(transcript, participant_identity) → dict with scores, feedback, report
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Optional
+from uuid import uuid4
+
+from app.services.eval_rag_service import (
+    ensure_benchmarks_indexed,
+    extract_qa_pairs,
+    build_rag_context_for_question,
+    RagContext,
+)
+from app.infrastructure.providers.llm import build_llm
+from app.config.database import get_database
+from app.models.schemas import EvaluationSchema
+
+logger = logging.getLogger("smartrecrut-ai-agent")
+
+# ---------------------------------------------------------------------------
+# Constantes
+# ---------------------------------------------------------------------------
+
+RAG_TOP_K = 3
+
+
+# ---------------------------------------------------------------------------
+# Types internes
+# ---------------------------------------------------------------------------
+
+@dataclass
+class QuestionEvaluation:
+    """Évaluation d'une question/réponse individuelle avec contexte RAG."""
+
+    question: str
+    reponse: str
+    rag_context: RagContext
+
+    # Scores attribués par le LLM
+    score_pertinence: float = 5.0
+    score_clarte: float = 5.0
+    score_coherence: float = 5.0
+    score_maitrise_technique: float = 5.0
+    score_soft_skills: float = 5.0
+    score_argumentation: float = 5.0
+
+    # Feedback qualitatif
+    commentaire: str = ""
+    forces: list[str] = field(default_factory=list)
+    faiblesses: list[str] = field(default_factory=list)
+
+    def to_scores_dict(self) -> dict[str, float]:
+        return {
+            "score_pertinence": self.score_pertinence,
+            "score_clarte": self.score_clarte,
+            "score_coherence": self.score_coherence,
+            "score_maitrise_technique": self.score_maitrise_technique,
+            "score_soft_skills": self.score_soft_skills,
+            "score_argumentation": self.score_argumentation,
+        }
+
+    def moyenne(self) -> float:
+        scores = self.to_scores_dict()
+        return sum(scores.values()) / len(scores)
+
+
+@dataclass
+class EvaluationReport:
+    """Rapport d'évaluation complet, agrégé sur toutes les questions."""
+
+    # Identité
+    candidat_email: str = ""
+    candidat_nom: str = ""
+
+    # Scores par question
+    evaluations: list[QuestionEvaluation] = field(default_factory=list)
+
+    # Moyennes globales
+    moyenne_pertinence: float = 0.0
+    moyenne_clarte: float = 0.0
+    moyenne_coherence: float = 0.0
+    moyenne_maitrise_technique: float = 0.0
+    moyenne_soft_skills: float = 0.0
+    moyenne_argumentation: float = 0.0
+    moyenne_generale: float = 0.0
+
+    # Synthèse globale générée par le LLM
+    synthese_globale: str = ""
+    forces_globales: list[str] = field(default_factory=list)
+    faiblesses_globales: list[str] = field(default_factory=list)
+    recommandation: str = "En attente"
+
+    def compute_averages(self) -> None:
+        """Calcule les moyennes globales à partir des évaluations individuelles."""
+        if not self.evaluations:
+            return
+
+        n = len(self.evaluations)
+        self.moyenne_pertinence = sum(e.score_pertinence for e in self.evaluations) / n
+        self.moyenne_clarte = sum(e.score_clarte for e in self.evaluations) / n
+        self.moyenne_coherence = sum(e.score_coherence for e in self.evaluations) / n
+        self.moyenne_maitrise_technique = sum(e.score_maitrise_technique for e in self.evaluations) / n
+        self.moyenne_soft_skills = sum(e.score_soft_skills for e in self.evaluations) / n
+        self.moyenne_argumentation = sum(e.score_argumentation for e in self.evaluations) / n
+        self.moyenne_generale = (
+            self.moyenne_pertinence
+            + self.moyenne_clarte
+            + self.moyenne_coherence
+            + self.moyenne_maitrise_technique
+            + self.moyenne_soft_skills
+            + self.moyenne_argumentation
+        ) / 6
+
+    def to_persist_dict(self, transcript: str) -> dict[str, Any]:
+        """
+        Convertit le rapport en dictionnaire pour la persistence MongoDB.
+        Compatible avec le schéma d'évaluation existant (EvaluationSchema).
+        """
+        return {
+            "id": str(uuid4()),
+            "score_pertinence": round(self.moyenne_pertinence, 2),
+            "score_clarte": round(self.moyenne_clarte, 2),
+            "score_coherence": round(self.moyenne_coherence, 2),
+            "score_maitrise_technique": round(self.moyenne_maitrise_technique, 2),
+            "score_soft_skills": round(self.moyenne_soft_skills, 2),
+            "score_argumentation": round(self.moyenne_argumentation, 2),
+            "commentaires_ia": self.synthese_globale,
+            "forces": self.forces_globales,
+            "faiblesses": self.faiblesses_globales,
+            "synthese": self.synthese_globale,
+            "decision": self.recommandation,
+            "decision_date": None,
+            "decision_commentaire": None,
+            "transcription_complete": transcript,
+            "date_entretien": datetime.now(timezone.utc).isoformat(),
+            "evaluations_detail": [
+                {
+                    "question": e.question,
+                    "reponse": e.reponse,
+                    "scores": e.to_scores_dict(),
+                    "commentaire": e.commentaire,
+                    "forces": e.forces,
+                    "faiblesses": e.faiblesses,
+                }
+                for e in self.evaluations
+            ],
+        }
+
+
+# ---------------------------------------------------------------------------
+# Extraction JSON du LLM
+# ---------------------------------------------------------------------------
+
+def _extract_json_object(text: str) -> str:
+    """Extrait le premier objet JSON valide d'une chaîne LLM."""
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
+        raise ValueError("JSON non trouvé dans la réponse LLM.")
+    return text[start : end + 1]
+
+
+# ---------------------------------------------------------------------------
+# Prompt système Few-Shot
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT = """Tu es un évaluateur d'entretien expert, spécialisé dans l'évaluation objective des réponses de candidats.
+
+MÉTHODE D'ÉVALUATION :
+Tu reçois :
+1. Une QUESTION posée au candidat
+2. La RÉPONSE du candidat
+3. Des CAS ÉTALONNÉS (3) qui sont les références les plus proches de cette question
+
+Tu dois évaluer la réponse du candidat en la COMPARANT aux cas étalonnés fournis.
+Utilise ces références comme barème d'étalonnage pour chaque critère.
+
+CRITÈRES D'ÉVALUATION (note sur 10) :
+
+1. **Pertinence** — Le candidat répond-il précisément à la question posée ?
+   Compare avec la réponse de référence : le candidat couvre-t-il les mêmes points clés ?
+
+2. **Clarté** — La réponse est-elle structurée, claire et compréhensible ?
+   Compare la structure avec les exemples de référence.
+
+3. **Cohérence** — La réponse est-elle logique et cohérente avec le profil du candidat ?
+   Y a-t-il des contradictions ou incohérences ?
+
+4. **Maîtrise Technique** — Le candidat utilise-t-il le vocabulaire technique approprié ?
+   Compare la précision technique avec les références.
+
+5. **Soft Skills** — Le candidat démontre-t-il des compétences relationnelles ?
+   (Communication, écoute, capacité à se remettre en question, travail d'équipe)
+
+6. **Argumentation** — Le candidat justifie-t-il ses réponses avec des exemples concrets ?
+   Compare la richesse des exemples avec les cas étalonnés.
+
+FORMAT DE RÉPONSE — Tu DOIS retourner UNIQUEMENT un objet JSON valide :
+
+{{
+  "score_pertinence": <float 0-10>,
+  "score_clarte": <float 0-10>,
+  "score_coherence": <float 0-10>,
+  "score_maitrise_technique": <float 0-10>,
+  "score_soft_skills": <float 0-10>,
+  "score_argumentation": <float 0-10>,
+  "commentaire": "<analyse comparative concise (2-3 phrases)>",
+  "forces": ["<force 1>", "<force 2>", ...],
+  "faiblesses": ["<faiblesse 1>", "<faiblesse 2>", ...]
+}}
+
+RÈGLES IMPORTANTES :
+- Les scores DOIVENT être cohérents avec les écarts observés par rapport aux cas étalonnés.
+- Si la réponse du candidat est MEILLEURE que la référence, note au-dessus.
+- Si la réponse est INFÉRIEURE, note en dessous.
+- Les forces et faiblesses doivent être spécifiques et concrètes, pas génériques.
+- Sois objectif et juste. N'hésite pas à être exigeant mais toujours constructif.
+- Ne renvoie que le JSON, rien d'autre."""
+
+
+def _build_evaluation_prompt(
+    question: str,
+    reponse: str,
+    rag_context: RagContext,
+) -> str:
+    """
+    Construit le prompt utilisateur avec le contexte RAG Few-Shot.
+
+    Args:
+        question: La question posée au candidat.
+        reponse: La réponse du candidat.
+        rag_context: Contexte RAG avec les cas similaires.
+
+    Returns:
+        Le prompt prêt à être envoyé au LLM.
+    """
+    parts: list[str] = [
+        "=== QUESTION POSÉE ===",
+        question,
+        "",
+        "=== RÉPONSE DU CANDIDAT ===",
+        reponse,
+        "",
+    ]
+
+    # Ajout du contexte Few-Shot si disponible
+    few_shot_block = rag_context.to_few_shot_prompt_block()
+    if few_shot_block:
+        parts.append(few_shot_block)
+    else:
+        logger.warning(
+            "Aucun cas étalonné trouvé pour cette question. "
+            "L'évaluation sera faite sans référence Few-Shot."
+        )
+
+    parts.append("")
+    parts.append(
+        "Évalue maintenant la réponse du candidat selon les critères définis. "
+        "Retourne UNIQUEMENT le JSON."
+    )
+
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Évaluation d'une question individuelle via LLM
+# ---------------------------------------------------------------------------
+
+async def _evaluate_single_qa(
+    question: str,
+    reponse: str,
+) -> QuestionEvaluation:
+    """
+    Évalue une paire Q/R individuelle via LLM avec contexte RAG Few-Shot.
+
+    Args:
+        question: La question posée.
+        reponse: La réponse du candidat.
+
+    Returns:
+        QuestionEvaluation avec les scores et le feedback.
+    """
+    # Construit le contexte RAG
+    rag_context = build_rag_context_for_question(question, top_k=RAG_TOP_K)
+
+    # Construit le prompt
+    prompt = _build_evaluation_prompt(question, reponse, rag_context)
+
+    # Appel LLM
+    llm = build_llm()
+    from livekit.agents.llm.chat_context import ChatContext
+
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="system", content=SYSTEM_PROMPT)
+    chat_ctx.add_message(role="user", content=prompt)
+
+    eval_result = QuestionEvaluation(
+        question=question,
+        reponse=reponse,
+        rag_context=rag_context,
+    )
+
+    try:
+        async with llm.chat(chat_ctx=chat_ctx) as stream:
+            chunks: list[str] = []
+            async for chunk in stream:
+                delta = getattr(chunk, "delta", None)
+                if delta is not None:
+                    content = getattr(delta, "content", None)
+                    if isinstance(content, str) and content:
+                        chunks.append(content)
+
+        raw_text = "".join(chunks).strip()
+        parsed = json.loads(_extract_json_object(raw_text))
+
+        eval_result.score_pertinence = float(parsed.get("score_pertinence", 5.0))
+        eval_result.score_clarte = float(parsed.get("score_clarte", 5.0))
+        eval_result.score_coherence = float(parsed.get("score_coherence", 5.0))
+        eval_result.score_maitrise_technique = float(parsed.get("score_maitrise_technique", 5.0))
+        eval_result.score_soft_skills = float(parsed.get("score_soft_skills", 5.0))
+        eval_result.score_argumentation = float(parsed.get("score_argumentation", 5.0))
+        eval_result.commentaire = str(parsed.get("commentaire", ""))
+        eval_result.forces = parsed.get("forces", [])
+        eval_result.faiblesses = parsed.get("faiblesses", [])
+
+    except Exception as e:
+        logger.error(
+            "Évaluation LLM échouée pour la question (%.50s...): %s",
+            question, str(e),
+        )
+        # En cas d'échec, les scores par défaut (5.0) sont conservés
+        eval_result.commentaire = f"Erreur lors de l'évaluation LLM : {str(e)[:100]}"
+
+    return eval_result
+
+
+# ---------------------------------------------------------------------------
+# Synthèse globale via LLM
+# ---------------------------------------------------------------------------
+
+SYNTHESE_PROMPT = """Tu es un recruteur expert qui rédige une synthèse de fin d'entretien.
+
+Tu reçois les évaluations détaillées de chaque question posée pendant l'entretien.
+Tu dois produire une synthèse globale en t'appuyant sur les scores et commentaires.
+
+FORMAT DE RÉPONSE — Retourne UNIQUEMENT ce JSON :
+
+{{
+  "synthese_globale": "Synthèse concise (3-5 phrases) résumant le profil du candidat, ses points forts et axes d'amélioration",
+  "forces_globales": ["force 1", "force 2", ...],
+  "faiblesses_globales": ["faiblesse 1", "faiblesse 2", ...],
+  "recommandation": "A recruter" | "Revoir" | "Rejeter",
+  "recommandation_justification": "Explication concise de la recommandation"
+}}"""
+
+
+async def _generate_synthese(
+    evaluations: list[QuestionEvaluation],
+) -> dict[str, Any]:
+    """
+    Génère la synthèse globale via LLM à partir des évaluations individuelles.
+
+    Args:
+        evaluations: Liste des évaluations par question.
+
+    Returns:
+        Dict avec synthese_globale, forces_globales, faiblesses_globales, recommandation.
+    """
+    if not evaluations:
+        return {
+            "synthese_globale": "Aucune évaluation disponible.",
+            "forces_globales": [],
+            "faiblesses_globales": [],
+            "recommandation": "En attente",
+            "recommandation_justification": "",
+        }
+
+    # Prépare un résumé des évaluations pour le LLM
+    resume_lines = ["Synthèse des évaluations par question :", ""]
+    for i, e in enumerate(evaluations, 1):
+        resume_lines.append(f"Question {i}: {e.question[:80]}...")
+        resume_lines.append(f"Moyenne : {e.moyenne():.1f}/10")
+        resume_lines.append(f"Forces : {'; '.join(e.forces[:2])}")
+        resume_lines.append(f"Faiblesses : {'; '.join(e.faiblesses[:2])}")
+        resume_lines.append(f"Commentaire : {e.commentaire[:150]}")
+        resume_lines.append("")
+
+    resume_lines.append("Moyennes globales :")
+    scores_dict = {}
+    for e in evaluations:
+        for k, v in e.to_scores_dict().items():
+            scores_dict.setdefault(k, []).append(v)
+
+    for k, v_list in scores_dict.items():
+        if v_list:
+            resume_lines.append(f"  {k} : {sum(v_list)/len(v_list):.2f}/10")
+
+    resume_text = "\n".join(resume_lines)
+
+    # Appel LLM
+    llm = build_llm()
+    from livekit.agents.llm.chat_context import ChatContext
+
+    chat_ctx = ChatContext.empty()
+    chat_ctx.add_message(role="system", content=SYNTHESE_PROMPT)
+    chat_ctx.add_message(role="user", content=resume_text)
+
+    default_result = {
+        "synthese_globale": "Synthèse générée automatiquement à partir des scores.",
+        "forces_globales": [],
+        "faiblesses_globales": [],
+        "recommandation": "En attente",
+        "recommandation_justification": "",
+    }
+
+    try:
+        async with llm.chat(chat_ctx=chat_ctx) as stream:
+            chunks: list[str] = []
+            async for chunk in stream:
+                delta = getattr(chunk, "delta", None)
+                if delta is not None:
+                    content = getattr(delta, "content", None)
+                    if isinstance(content, str) and content:
+                        chunks.append(content)
+
+        raw_text = "".join(chunks).strip()
+        parsed = json.loads(_extract_json_object(raw_text))
+
+        return {
+            "synthese_globale": str(parsed.get("synthese_globale", default_result["synthese_globale"])),
+            "forces_globales": parsed.get("forces_globales", []),
+            "faiblesses_globales": parsed.get("faiblesses_globales", []),
+            "recommandation": str(parsed.get("recommandation", default_result["recommandation"])),
+            "recommandation_justification": str(parsed.get("recommandation_justification", "")),
+        }
+    except Exception as e:
+        logger.error("Génération de synthèse LLM échouée : %s", str(e))
+        return default_result
+
+
+# ---------------------------------------------------------------------------
+# Fonction principale : évaluation complète de l'entretien
+# ---------------------------------------------------------------------------
+
+async def evaluate_interview(
+    *,
+    transcript: str,
+    participant_identity: str,
+) -> Optional[str]:
+    """
+    Évalue un entretien complet via l'approche RAG Few-Shot.
+
+    Flux :
+    1. Garantit que les benchmarks sont indexés dans ChromaDB.
+    2. Extrait les paires Q/R de la transcription.
+    3. Pour chaque paire : recherche RAG + évaluation LLM Few-Shot.
+    4. Agrège les scores et génère la synthèse globale.
+    5. Persiste le rapport complet dans MongoDB.
+    6. Retourne l'ID de l'évaluation créée.
+
+    Args:
+        transcript: Transcription complète de l'entretien LiveKit.
+        participant_identity: Identifiant du candidat (email ou nom).
+
+    Returns:
+        L'ID de l'évaluation créée, ou None si échec.
+    """
+    # ── 1) Indexation des benchmarks ──────────────────────────────
+    try:
+        indexed = ensure_benchmarks_indexed()
+        if not indexed:
+            logger.warning(
+                "Indexation des benchmarks RAG indisponible. "
+                "L'évaluation se fera sans contexte Few-Shot."
+            )
+    except Exception as e:
+        logger.warning("Échec indexation benchmarks : %s", str(e))
+
+    # ── 2) Extraction Q/R ─────────────────────────────────────────
+    qa_pairs = extract_qa_pairs(transcript)
+
+    if not qa_pairs:
+        logger.warning(
+            "Aucune paire Q/R extraite de la transcription. "
+            "Impossible d'évaluer un entretien vide."
+        )
+        return None
+
+    logger.info("Évaluation RAG Few-Shot : %d paires Q/R à traiter.", len(qa_pairs))
+
+    # ── 3) Évaluation de chaque question ──────────────────────────
+    evaluations: list[QuestionEvaluation] = []
+    for i, qa in enumerate(qa_pairs):
+        logger.info(
+            "Évaluation question %d/%d : %.60s...",
+            i + 1, len(qa_pairs), qa["question"],
+        )
+        eval_result = await _evaluate_single_qa(
+            question=qa["question"],
+            reponse=qa["reponse"],
+        )
+        evaluations.append(eval_result)
+
+        logger.info(
+            "  → Scores : p=%.1f c=%.1f co=%.1f mt=%.1f ss=%.1f a=%.1f | moyenne=%.1f",
+            eval_result.score_pertinence,
+            eval_result.score_clarte,
+            eval_result.score_coherence,
+            eval_result.score_maitrise_technique,
+            eval_result.score_soft_skills,
+            eval_result.score_argumentation,
+            eval_result.moyenne(),
+        )
+
+    # ── 4) Agrégation et synthèse ─────────────────────────────────
+    report = EvaluationReport(
+        candidat_email=participant_identity.strip(),
+        candidat_nom=participant_identity.strip(),
+        evaluations=evaluations,
+    )
+    report.compute_averages()
+
+    # Génération de la synthèse globale via LLM
+    synthese_result = await _generate_synthese(evaluations)
+    report.synthese_globale = synthese_result.get("synthese_globale", "")
+    report.forces_globales = synthese_result.get("forces_globales", [])
+    report.faiblesses_globales = synthese_result.get("faiblesses_globales", [])
+    report.recommandation = synthese_result.get("recommandation", "En attente")
+
+    logger.info(
+        "Synthèse globale : moyenne=%.2f, recommandation=%s",
+        report.moyenne_generale,
+        report.recommandation,
+    )
+
+    # ── 5) Persistance MongoDB ────────────────────────────────────
+    evaluation_dict = report.to_persist_dict(transcript)
+    evaluation_id = evaluation_dict.get("id")
+
+    try:
+        db = get_database()
+        candidat_email = participant_identity.strip()
+        candidat_nom = participant_identity.strip()
+
+        await db.candidats.update_one(
+            {"email": candidat_email},
+            {
+                "$push": {"evaluations": evaluation_dict},
+                "$setOnInsert": {
+                    "nom": candidat_nom,
+                    "email": candidat_email,
+                    "telephone": None,
+                    "cv_url": None,
+                    "competences": [],
+                    "created_at": datetime.now(timezone.utc),
+                },
+            },
+            upsert=True,
+        )
+
+        logger.info(
+            "Rapport RAG Few-Shot persisté dans MongoDB pour %s (id=%s, "
+            "moyennes : p=%.2f c=%.2f co=%.2f mt=%.2f ss=%.2f a=%.2f | général=%.2f)",
+            candidat_email,
+            evaluation_id,
+            report.moyenne_pertinence,
+            report.moyenne_clarte,
+            report.moyenne_coherence,
+            report.moyenne_maitrise_technique,
+            report.moyenne_soft_skills,
+            report.moyenne_argumentation,
+            report.moyenne_generale,
+        )
+
+        return evaluation_id
+
+    except Exception as e:
+        logger.error(
+            "Échec de la persistence MongoDB du rapport pour %s : %s",
+            participant_identity, str(e),
+        )
+        return None
+
+
+# ---------------------------------------------------------------------------
+# Fonction déclencheur en arrière-plan (compatible avec l'API existante)
+# ---------------------------------------------------------------------------
+
+def evaluate_interview_background(
+    *,
+    transcript: str,
+    participant_identity: str,
+    background_tasks: Any = None,
+) -> None:
+    """
+    Déclenche l'évaluation RAG Few-Shot en arrière-plan.
+
+    Compatible avec l'interface de l'ancienne fonction evaluate_interaction_background
+    dans runner.py.
+
+    Args:
+        transcript: Transcription complète de l'entretien.
+        participant_identity: Identifiant du candidat.
+        background_tasks: FastAPI BackgroundTasks ou None.
+    """
+    import asyncio
+
+    if background_tasks is not None:
+        background_tasks.add_task(
+            evaluate_interview,
+            transcript=transcript,
+            participant_identity=participant_identity,
+        )
+        return
+
+    asyncio.create_task(
+        evaluate_interview(
+            transcript=transcript,
+            participant_identity=participant_identity,
+        )
+    )

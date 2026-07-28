@@ -31,11 +31,16 @@ export default function CandidatesTable() {
   const [filter, setFilter] = useState("all");
 
   useEffect(() => {
-    const onCandidateUpdate = (e) => {
+  const onCandidateUpdate = (e) => {
       setCandidates((prev) => {
         const updated = e.detail;
+        // Clé primaire : candidat_id. Fallback sur email (pour les events sourcing).
+        const key = updated.candidat_id || updated.email || updated._id;
+        if (!key) {
+          return [...prev, updated];
+        }
         const idx = prev.findIndex(
-          (c) => c.email === updated.email || c._id === updated._id
+          (c) => c.candidat_id === key || c.email === key || c._id === key
         );
         if (idx >= 0) {
           const next = [...prev];

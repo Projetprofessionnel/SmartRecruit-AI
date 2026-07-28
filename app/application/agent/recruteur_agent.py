@@ -71,7 +71,7 @@ def _format_history_messages(messages: list[dict] | None) -> str:
 
 
 def make_system_prompt(
-    chat_ctx: InterviewContext,
+    chat_ctx: InterviewContext | None = None,
     interview_memory: InterviewMemoryData | None = None,
     candidate_ctx: CandidateDynamicContext | None = None,
 ) -> str:
@@ -115,8 +115,8 @@ def make_system_prompt(
     # 3) RAG statique (CV brut + fiche de poste) — toujours injecté
     #    même si le contexte dynamique existe, car il apporte le détail
     # ------------------------------------------------------------------
-    cv = (chat_ctx.cv_text or "").strip()
-    jd = (chat_ctx.job_description_text or "").strip()
+    cv = (chat_ctx.cv_text or "").strip() if chat_ctx is not None else ""
+    jd = (chat_ctx.job_description_text or "").strip() if chat_ctx is not None else ""
 
     rag_blocks: list[str] = []
     if cv:
@@ -206,6 +206,9 @@ class RecruteurAgent(Agent):
     STT/LLM/TTS + tour de parole sont gérés dans entrypoints/worker.py
     via AgentSession.
 
+    Permet la mise à jour dynamique des instructions via `update_instructions()`
+    pour injecter le contexte RAG une fois chargé en arrière-plan.
+
     Paramètres :
     - chat_ctx : contexte RAG statique (CV + JD depuis fichiers)
     - interview_memory : historique Redis (optionnel)
@@ -214,7 +217,7 @@ class RecruteurAgent(Agent):
 
     def __init__(
         self,
-        chat_ctx: InterviewContext,
+        chat_ctx: InterviewContext | None = None,
         interview_memory: InterviewMemoryData | None = None,
         candidate_ctx: CandidateDynamicContext | None = None,
     ) -> None:
@@ -224,3 +227,15 @@ class RecruteurAgent(Agent):
             candidate_ctx=candidate_ctx,
         )
         super().__init__(instructions=instructions)
+
+    def refresh_context(self,
+        chat_ctx: InterviewContext | None = None,
+        interview_memory: InterviewMemoryData | None = None,
+        candidate_ctx: CandidateDynamicContext | None = None,
+    ) -> None:
+        """Met à jour le contexte système de l'agent (RAG, candidat, historique)."""
+        self._instructions = make_system_prompt(
+            chat_ctx=chat_ctx,
+            interview_memory=interview_memory,
+            candidate_ctx=candidate_ctx,
+        )

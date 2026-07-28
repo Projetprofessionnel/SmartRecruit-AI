@@ -372,9 +372,17 @@ async def process_cv(
                 "uuid": str(candidat_uuid),
                 "nom": nom,
                 "email": email,
-                "telephone": None,
+                "telephone": structured.telephone,
                 "cv_url": file.filename,
                 "competences": competences,
+                "profil": structured.profil,
+                "experience_years": structured.experience_years,
+                "diplomes": structured.diplomes,
+                "certifications": structured.certifications,
+                "langues": structured.langues,
+                "centres_interet": structured.centres_interet,
+                "localisation": structured.localisation,
+                "experiences": structured.experiences,
                 "created_at": datetime.utcnow(),
                 "evaluations": [],
             })
@@ -384,13 +392,24 @@ async def process_cv(
             candidat_oid = existing["_id"]
             existing_uuid = existing.get("uuid")
             candidat_uuid = uuid.UUID(existing_uuid) if existing_uuid else uuid.uuid4()
-            # Mise à jour des compétences et cv_url
+            # Mise à jour de tous les champs extraits par Gemini
             await db.candidats.update_one(
                 {"_id": candidat_oid},
                 {"$set": {
                     "cv_url": file.filename,
+                    "nom": nom,
+                    "email": email,
+                    "telephone": structured.telephone,
                     "competences": competences,
                     "uuid": str(candidat_uuid),
+                    "profil": structured.profil,
+                    "experience_years": structured.experience_years,
+                    "diplomes": structured.diplomes,
+                    "certifications": structured.certifications,
+                    "langues": structured.langues,
+                    "centres_interet": structured.centres_interet,
+                    "localisation": structured.localisation,
+                    "experiences": structured.experiences,
                 }},
             )
             logger.info("POST /sourcing/process-cv: candidat existant mis à jour %s (%s)", nom, email)

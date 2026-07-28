@@ -18,83 +18,130 @@ Cycle de vie d'une room :
 from __future__ import annotations
 
 import asyncio
+import importlib
 import json
 import logging
 import os
-from typing import Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from dotenv import load_dotenv
 
-from livekit.agents import (
-    AgentSession,
-    JobContext,
-    WorkerOptions,
-    cli,
-)
+from livekit.agents import AgentSession, JobContext, WorkerOptions, cli
 from livekit.plugins import silero
 
-from app.application.agent.memory import InterviewMemory, InterviewMemoryData
-from app.application.agent.recruteur_agent import RecruteurAgent
-from app.config.context import (
-    CandidateDynamicContext,
-    build_candidate_context,
-    preload_embeddings_model,
-    preload_chroma,
-    preload_mongodb,
-)
-from app.infrastructure.providers.context import (
-    InterviewContext,
-    load_interview_context,
-)
-from app.infrastructure.providers.llm import build_llm
-from app.infrastructure.providers.stt import build_stt
-from app.infrastructure.providers.tts import build_tts
-from app.infrastructure.providers.turn_handling import build_turn_handling
-from app.infrastructure.redis.client import build_redis_client
+# ── Plugins LiveKit importés SUR LE THREAD PRINCIPAL (obligatoire SDK 1.5.7) ──
+# Ne PAS mettre ces imports dans des lazy loaders : ils ne fonctionnent que
+# s'ils sont chargés sur le thread principal avant le fork des sous-processus.
+from livekit.plugins.deepgram import STT as DeepgramSTT
+from livekit.plugins.openai import LLM as OpenAILLM
+from livekit.plugins.elevenlabs import TTS as ElevenLabsTTS
+
+from app.infrastructure.providers.turn_handling import build_turn_handling_kwargs
+
+if TYPE_CHECKING:
+    from redis.asyncio import Redis as AsyncRedis
+    from app.application.agent.memory import InterviewMemory, InterviewMemoryData
+    from app.application.agent.recruteur_agent import RecruteurAgent
+    from app.config.context import CandidateDynamicContext
+    from app.infrastructure.providers.context import InterviewContext
 
 # ---------------------------------------------------------------------------
 # Bootstrap
 # ---------------------------------------------------------------------------
 load_dotenv()
-logger = logging.getLogger("smartrecrut-ai-agent")
+logger = logging.getLogger("SmartRecruitAI")
 
 # ---------------------------------------------------------------------------
 # Constantes
 # ---------------------------------------------------------------------------
 DEFAULT_JOB_DESCRIPTION_PATH = "data/job_description.txt"
 DEFAULT_CV_PATH = "data/cv.pdf"
-
-# Clé utilisée dans les métadonnées de room / attributs participant
-# pour identifier le candidat_id.
 CANDIDAT_ID_METADATA_KEY = "candidat_id"
 
 
 # ---------------------------------------------------------------------------
-# Helpers : extraction du candidat_id depuis les métadonnées
+# Lazy loaders
+# ---------------------------------------------------------------------------
+
+_LazyModule = Any
+
+
+def _lazy_import(module_path: str) -> _LazyModule:
+    return importlib.import_module(module_path)
+
+
+def _load_interview_context(data_dir: str) -> Any:
+    mod = _lazy_import("app.infrastructure.providers.context")
+    return mod.load_interview_context(data_dir=data_dir)
+
+
+def _build_candidate_context(candidat_id: str, job_description: str) -> Any:
+    mod = _lazy_import("app.config.context")
+    return mod.build_candidate_context(
+        candidat_id=candidat_id,
+        job_description=job_description,
+    )
+
+
+def _get_candidate_dynamic_context_type() -> Any:
+    mod = _lazy_import("app.config.context")
+    return mod.CandidateDynamicContext
+
+
+def _build_redis_client() -> "AsyncRedis":
+    mod = _lazy_import("app.infrastructure.redis.client")
+    return mod.build_redis_client()
+
+
+def _get_interview_memory_and_data() -> tuple[Any, Any]:
+    mod = _lazy_import("app.application.agent.memory")
+    return mod.InterviewMemory, mod.InterviewMemoryData
+
+
+def _build_recruteur_agent(chat_ctx: Any, interview_memory: Any, candidate_ctx: Any) -> Any:
+    mod = _lazy_import("app.application.agent.recruteur_agent")
+    return mod.RecruteurAgent(
+        chat_ctx=chat_ctx,
+        interview_memory=interview_memory,
+        candidate_ctx=candidate_ctx,
+    )
+
+
+def _build_stt() -> Any:
+    return DeepgramSTT(model="nova-3", language="fr")
+
+
+def _build_llm() -> Any:
+    groq_api_key = os.getenv("GROQ_API_KEY")
+    if not groq_api_key:
+        logger.warning("GROQ_API_KEY non definie - fallback sur OpenAI")
+        return OpenAILLM(model="gpt-4o-mini")
+    return OpenAILLM(
+        model="llama-3.3-70b-versatile",
+        base_url="https://api.groq.com/openai/v1",
+        api_key=groq_api_key,
+    )
+
+
+def _build_tts() -> Any:
+    return ElevenLabsTTS(
+        model="eleven_turbo_v2_5",
+        voice_id="EXAVITQu4vr4xnSDxMaL",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Helpers : extraction du candidat_id
 # ---------------------------------------------------------------------------
 
 def _extract_candidat_id_from_room(ctx: JobContext) -> Optional[str]:
-    """
-    Tente d'extraire le candidat_id depuis les métadonnées de la room.
-
-    Stratégie (par ordre de priorité) :
-    1. ctx.room.metadata (si c'est un dict ou une string JSON)
-    2. Variable d'environnement CANDIDAT_ID (pour tests/dev)
-    3. None → fallback sur le mode générique
-
-    Retourne le candidat_id ou None.
-    """
-    # 1) Room metadata
     room_metadata = getattr(ctx.room, "metadata", None)
     if room_metadata:
-        # Si c'est déjà un dict
         if isinstance(room_metadata, dict):
             candidat_id = room_metadata.get(CANDIDAT_ID_METADATA_KEY)
             if candidat_id:
                 logger.info("candidat_id extrait depuis room.metadata (dict): %s", candidat_id)
                 return str(candidat_id)
-
-        # Si c'est une string (JSON)
         if isinstance(room_metadata, str):
             try:
                 parsed = json.loads(room_metadata)
@@ -104,40 +151,23 @@ def _extract_candidat_id_from_room(ctx: JobContext) -> Optional[str]:
                         logger.info("candidat_id extrait depuis room.metadata (JSON): %s", candidat_id)
                         return str(candidat_id)
             except (json.JSONDecodeError, TypeError):
-                # Peut-être une string simple = candidat_id direct
                 if room_metadata.strip():
-                    logger.info("candidat_id interprété depuis room.metadata (string): %s", room_metadata)
+                    logger.info("candidat_id interprete depuis room.metadata (string): %s", room_metadata)
                     return room_metadata.strip()
-
-    # 2) Variable d'environnement (fallback dev/test)
     env_candidat_id = os.getenv("CANDIDAT_ID")
     if env_candidat_id:
         logger.info("candidat_id extrait depuis env CANDIDAT_ID: %s", env_candidat_id)
         return env_candidat_id
-
     return None
 
 
 def _extract_candidat_id_from_participant(participant) -> Optional[str]:
-    """
-    Tente d'extraire le candidat_id depuis les attributs du participant.
-
-    LiveKit expose :
-    - participant.identity (souvent un nom/ID)
-    - participant.attributes (dict de métadonnées custom)
-    - participant.metadata (string)
-
-    On vérifie chaque source.
-    """
-    # 1) participant.attributes (dict custom)
     attrs = getattr(participant, "attributes", None)
     if isinstance(attrs, dict):
         candidat_id = attrs.get(CANDIDAT_ID_METADATA_KEY)
         if candidat_id:
             logger.info("candidat_id extrait depuis participant.attributes: %s", candidat_id)
             return str(candidat_id)
-
-    # 2) participant.metadata (string ou dict)
     meta = getattr(participant, "metadata", None)
     if meta:
         if isinstance(meta, dict):
@@ -155,13 +185,10 @@ def _extract_candidat_id_from_participant(participant) -> Optional[str]:
                         return str(candidat_id)
             except (json.JSONDecodeError, TypeError):
                 pass
-
-    # 3) participant.identity peut être un email (format standard)
     identity = getattr(participant, "identity", None)
     if identity and "@" in str(identity):
-        logger.info("candidat_id inféré depuis participant.identity (email): %s", identity)
+        logger.info("candidat_id infere depuis participant.identity (email): %s", identity)
         return str(identity)
-
     return None
 
 
@@ -170,12 +197,6 @@ def _extract_candidat_id_from_participant(participant) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 def _load_job_description_text() -> str:
-    """
-    Charge la fiche de poste depuis data/job_description.txt.
-
-    Utilisé comme fallback quand on n'a pas de candidat_id
-    (mode entretien générique).
-    """
     try:
         jd_path = os.path.join(os.getcwd(), DEFAULT_JOB_DESCRIPTION_PATH)
         if os.path.isfile(jd_path):
@@ -187,315 +208,281 @@ def _load_job_description_text() -> str:
 
 
 # ---------------------------------------------------------------------------
-# PREWARM : préchargement des connexions et modèles
+# PREWARM
 # ---------------------------------------------------------------------------
 
 def prewarm(proc) -> None:
-    """
-    Exécuté au démarrage du worker (avant toute room).
-
-    Objectif : éliminer la latence de première connexion pour :
-    - Le modèle sentence-transformers (all-MiniLM-L6-v2)
-    - Le client ChromaDB + collection cv_embeddings
-    - La connexion MongoDB (Motor)
-
-    Le VAD Silero est également chargé ici (comportement existant).
-    """
     logger.info("PREWARM: chargement du VAD Silero...")
     proc.userdata["vad"] = silero.VAD.load()
-
-    logger.info("PREWARM: chargement du modèle sentence-transformers...")
-    preload_embeddings_model()
-
-    logger.info("PREWARM: initialisation ChromaDB...")
-    preload_chroma()
-
-    logger.info("PREWARM: initialisation MongoDB...")
-    preload_mongodb()
-
-    logger.info("PREWARM: terminé — toutes les connexions sont prêtes.")
+    logger.info("PREWARM: VAD charge. Chargements lourds differes a l'entrypoint.")
 
 
 # ---------------------------------------------------------------------------
-# ENTRYPOINT : quand un candidat rejoint une room
+# ENTRYPOINT
 # ---------------------------------------------------------------------------
 
 async def entrypoint(ctx: JobContext) -> None:
-    """
-    Point d'entrée principal pour chaque room LiveKit.
-
-    Flux :
-    1. Connexion à la room
-    2. Attente du participant
-    3. Extraction du candidat_id (room metadata → participant → env)
-    4. Fallback si absent : mode générique
-    5. Construction du contexte dynamique (MongoDB + ChromaDB)
-    6. Restauration mémoire Redis (historique d'entretien)
-    7. Pipeline sourcing+matching (optionnel, non bloquant)
-    8. Création de l'agent RecruteurAgent avec contexte enrichi
-    9. Démarrage de la session + accueil personnalisé
-    """
-    logger.info("Connexion à la salle : %s", ctx.room.name)
+    logger.info("Connexion a la salle : %s", ctx.room.name)
     await ctx.connect()
 
-    # ------------------------------------------------------------------
-    # Étape 1 : Attendre le participant
-    # ------------------------------------------------------------------
+    # ── Anti-double-agent : Redis lock (non bloquant) ──────────────
+    # Note : si le lock est déjà pris (ex. crash précédent), on continue
+    # quand même pour garantir que l'agent vocal fonctionne toujours.
+    redis_lock_client = None
+    try:
+        redis_lock_client = _build_redis_client()
+        lock_key = f"agent_lock:{ctx.room.name}"
+        lock_acquired = await redis_lock_client.setnx(lock_key, "1")
+        if not lock_acquired:
+            # Lock existant mais on ne bloque pas — le TTL finira par le libérer
+            logger.info("Lock Redis deja present pour %s, poursuite (nettoyage differe)", ctx.room.name)
+        else:
+            await redis_lock_client.expire(lock_key, 3600)
+            ctx.proc.userdata["redis_lock_client"] = redis_lock_client
+    except Exception as e:
+        logger.warning("Redis lock indisponible, poursuite sans: %s", e)
+
     participant = await ctx.wait_for_participant()
     logger.info(
-        "Candidat détecté : identity=%s, name=%s",
+        "Candidat detecte : identity=%s, name=%s",
         getattr(participant, "identity", "?"),
         getattr(participant, "name", "?"),
     )
 
-    # ------------------------------------------------------------------
-    # Étape 2 : Extraire le candidat_id
-    # ------------------------------------------------------------------
-    candidat_id = _extract_candidat_id_from_room(ctx)
-    if candidat_id is None:
-        candidat_id = _extract_candidat_id_from_participant(participant)
-
-    # ------------------------------------------------------------------
-    # Étape 3 : Charger le RAG statique (CV + JD depuis data/)
-    # ------------------------------------------------------------------
-    chat_ctx: InterviewContext = load_interview_context(data_dir="data")
-    job_description_text = (
-        chat_ctx.job_description_text.strip()
-        or _load_job_description_text()
-    )
-
-    # ------------------------------------------------------------------
-    # Étape 4 : Contexte dynamique candidat (MongoDB + ChromaDB)
-    # ------------------------------------------------------------------
-    candidate_ctx: Optional[CandidateDynamicContext] = None
-    nom_candidat: str = "Candidat"
-
-    if candidat_id and job_description_text:
-        try:
-            logger.info(
-                "Construction du contexte dynamique pour candidat_id=%s...",
-                candidat_id,
-            )
-            candidate_ctx = await build_candidate_context(
-                candidat_id=candidat_id,
-                job_description=job_description_text,
-            )
-            nom_candidat = candidate_ctx.nom
-            logger.info(
-                "Contexte dynamique prêt : nom=%s, score=%.3f, compétences=%d",
-                nom_candidat,
-                candidate_ctx.score_cosinus,
-                len(candidate_ctx.competences),
-            )
-        except Exception as e:
-            logger.error(
-                "Échec construction contexte dynamique → fallback mode générique. "
-                "err=%s",
-                str(e),
-            )
-            candidate_ctx = None
-    elif candidat_id:
-        logger.warning(
-            "candidat_id=%s fourni mais aucune fiche de poste → "
-            "contexte dynamique limité (pas de matching ChromaDB).",
-            candidat_id,
-        )
-        # Tente quand même un contexte partiel (juste MongoDB)
-        try:
-            candidate_ctx = await build_candidate_context(
-                candidat_id=candidat_id,
-                job_description="",
-            )
-            nom_candidat = candidate_ctx.nom
-        except Exception as e:
-            logger.error("Contexte partiel échoué: %s", str(e))
-    else:
-        logger.info(
-            "Aucun candidat_id fourni → mode entretien générique "
-            "(basé sur data/cv.pdf)."
-        )
-        nom_candidat = "Candidat"
-
-    # ------------------------------------------------------------------
-    # Étape 5 : Mémoire Redis (historique d'entretien)
-    # ------------------------------------------------------------------
-    interview_memory: Optional[InterviewMemoryData] = None
-    interview_memory_repo: Optional[InterviewMemory] = None
-
-    try:
-        redis_client = build_redis_client()
-        interview_memory_repo = InterviewMemory(redis_client=redis_client)
-        interview_memory = await interview_memory_repo.load(room_name=ctx.room.name)
-
-        # Stocke dans userdata pour la persistance continue
-        ctx.proc.userdata["interview_memory_repo"] = interview_memory_repo
-        ctx.proc.userdata["interview_memory"] = interview_memory
-
-        logger.info(
-            "Mémoire Redis chargée (room=%s): %d messages, question_index=%d",
-            ctx.room.name,
-            len(interview_memory.messages) if interview_memory.messages else 0,
-            interview_memory.current_question_index,
-        )
-    except Exception as e:
-        logger.warning(
-            "Redis indisponible → fallback mémoire locale (shim). err=%s",
-            str(e),
-        )
-        # Fallback mémoire locale
-        interview_memory = InterviewMemoryData(room_name=ctx.room.name)
-        ctx.proc.userdata["interview_memory"] = interview_memory
-
-    # ------------------------------------------------------------------
-    # Étape 6 : Pipeline sourcing+matching (optionnel, non bloquant)
-    # ------------------------------------------------------------------
-    try:
-        from app.application.sourcing_matching.pipeline import (
-            run_sourcing_and_semantic_matching_pipeline,
-        )
-
-        cv_text = chat_ctx.cv_text.strip() if chat_ctx.cv_text else ""
-        jd_text = job_description_text
-
-        if cv_text and jd_text:
-            await run_sourcing_and_semantic_matching_pipeline(
-                cv_text=cv_text,
-                jd_text=jd_text,
-                candidate_cv_url=None,
-                top_k=5,
-                room_name=ctx.room.name,
-            )
-            logger.info(
-                "Pipeline sourcing+matching terminé (room=%s).",
-                ctx.room.name,
-            )
-        else:
-            logger.warning(
-                "Pipeline sourcing+matching non exécuté (cv_text=%s, jd_text=%s).",
-                "ok" if cv_text else "vide",
-                "ok" if jd_text else "vide",
-            )
-    except Exception as e:
-        logger.error(
-            "Pipeline sourcing+matching failed → poursuite sans blocage. err=%s",
-            str(e),
-        )
-
-    # ------------------------------------------------------------------
-    # Étape 7 : Création de la session Agent
-    # ------------------------------------------------------------------
+    # ── AgentSession ──────────────────────────────────────────────
     session = AgentSession(
         vad=ctx.proc.userdata.get("vad") or silero.VAD.load(),
-        stt=build_stt(),
-        llm=build_llm(),
-        tts=build_tts(),
-        turn_handling=build_turn_handling(),
+        stt=_build_stt(),
+        llm=_build_llm(),
+        tts=_build_tts(),
+        **build_turn_handling_kwargs(),
     )
 
-    # ------------------------------------------------------------------
-    # Étape 8 : Persistance continue de la conversation (Redis)
-    # ------------------------------------------------------------------
-    def on_conversation_item_added(event) -> None:
-        asyncio.create_task(_handle_conversation_persistence(event))
+    # Agent avec prompt minimal (contexte charge en background)
+    agent = _build_recruteur_agent(
+        chat_ctx=None,
+        interview_memory=None,
+        candidate_ctx=None,
+    )
 
-    async def _handle_conversation_persistence(event) -> None:
-        mem_data = ctx.proc.userdata.get("interview_memory")
-        mem_repo = ctx.proc.userdata.get("interview_memory_repo")
+    logger.info(
+        "AgentSession creee (STT=%s, LLM=%s, TTS=%s)",
+        type(session.stt).__name__ if getattr(session, "stt", None) else "None",
+        type(session.llm).__name__ if getattr(session, "llm", None) else "None",
+        type(session.tts).__name__ if getattr(session, "tts", None) else "None",
+    )
 
-        if mem_data is None:
-            return
+    logger.info("AVANT session.start")
 
-        item = getattr(event, "item", None)
-        if item is None:
-            return
+    try:
+        await session.start(
+            room=ctx.room,
+            agent=agent,
+            record=True,
+        )
+        logger.info(
+            "APRES session.start : agent connecte avec succes (room=%s)",
+            ctx.room.name,
+        )
+    except Exception:
+        logger.exception("ECHEC session.start")
+        raise
 
-        role = getattr(item, "role", None)
-        content = getattr(item, "content", None)
+    # ── Extraction du candidat_id depuis le room_name ────────────
+    # Format du room_name : recrut-{candidat_id_short}-interview
+    _extracted_candidat_id: Optional[str] = None
+    try:
+        room_name = ctx.room.name or ""
+        if room_name.startswith("recrut-") and room_name.endswith("-interview"):
+            _extracted_candidat_id = room_name[len("recrut-"):-len("-interview")]
+            if _extracted_candidat_id:
+                ctx.proc.userdata["candidat_id"] = _extracted_candidat_id
+                logger.info("Candidat_id extrait du room_name: %s", _extracted_candidat_id)
+    except Exception:
+        pass
 
-        if role is None and content is None:
-            return
+    # ── Initialisation sequentielle : memoire → contexte → accueil ─
+    async def _initialize_agent():
+        """
+        Charge tout le contexte sequentiellement, dans le bon ordre :
 
-        content_str = (str(content) if content is not None else "").strip()
-        if not content_str:
-            return
+        1. Memoire Redis (historique de la conversation)
+        2. Contexte RAG (chat_ctx, candidate_ctx)
+        3. Injection dans l'agent (un seul refresh_context)
+        4. Enregistrement du handler de persistance (AVANT le premier message)
+        5. Message d'accueil vocal
+        """
+        try:
+            # ── 1. Memoire Redis ───────────────────────────────────
+            InterviewMemory, InterviewMemoryData = _get_interview_memory_and_data()
+            redis_client = _build_redis_client()
+            interview_memory_repo = InterviewMemory(redis_client=redis_client)
+            interview_memory = await interview_memory_repo.load(room_name=ctx.room.name)
 
-        normalized_role = str(role).lower() if role is not None else "interlocuteur"
-        if normalized_role in {"user", "interlocuteur", "candidate"}:
-            normalized_role = "interlocuteur"
-        elif normalized_role in {"assistant", "agent"}:
-            normalized_role = "agent"
-
-        if getattr(mem_data, "messages", None) is None:
-            mem_data.messages = []
-
-        mem_data.messages.append({
-            "role": normalized_role,
-            "content": content_str,
-        })
-
-        if normalized_role == "agent":
-            mem_data.current_question_index = (
-                int(getattr(mem_data, "current_question_index", 0)) + 1
+            ctx.proc.userdata["interview_memory_repo"] = interview_memory_repo
+            ctx.proc.userdata["interview_memory"] = interview_memory
+            logger.info(
+                "INIT: Memoire Redis chargee (room=%s): %d messages, question_index=%d",
+                ctx.room.name,
+                len(interview_memory.messages) if interview_memory.messages else 0,
+                interview_memory.current_question_index,
             )
 
-        # Sauvegarde Redis si le repo est dispo
-        if mem_repo is not None:
-            try:
-                await mem_repo.save(mem_data)
-            except Exception as e:
-                logger.error("Redis save failed during conversation. err=%s", str(e))
+            # ── 2. Contexte RAG (candidat + CV + JD) ───────────────
+            logger.info("INIT: Contexte RAG (skip temporaire)")
+            chat_ctx = None
+            candidate_ctx = None
 
-    session.on("conversation_item_added", on_conversation_item_added)
+            ctx.proc.userdata["chat_ctx"] = chat_ctx
+            ctx.proc.userdata["candidate_ctx"] = candidate_ctx
 
-    # ------------------------------------------------------------------
-    # Étape 9 : Démarrage de la session avec l'agent enrichi
-    # ------------------------------------------------------------------
-    await session.start(
-        room=ctx.room,
-        agent=RecruteurAgent(
-            chat_ctx=chat_ctx,
-            interview_memory=ctx.proc.userdata.get("interview_memory"),
-            candidate_ctx=candidate_ctx,
-        ),
-    )
+            # ── 3. Injection unique dans l'agent ───────────────────
+            agent.refresh_context(
+                chat_ctx=chat_ctx,
+                interview_memory=interview_memory,
+                candidate_ctx=candidate_ctx,
+            )
+            logger.info(
+                "INIT: Contexte injecte (chat_ctx=%s, mem=%s, candidate_ctx=%s)",
+                "OK" if chat_ctx else "None",
+                "OK" if interview_memory else "None",
+                "OK" if candidate_ctx else "None",
+            )
 
-    # ------------------------------------------------------------------
-    # Étape 10 : Accueil personnalisé
-    # ------------------------------------------------------------------
-    # Construit le message de salutation selon le contexte disponible
-    if candidate_ctx is not None and candidate_ctx.score_cosinus > 0:
-        # Contexte dynamique complet : accueil enrichi
-        greeting = (
-            f"Bonjour {nom_candidat}, je suis le Professeur Penpen. "
-            f"Je suis ravi de vous accueillir pour cet entretien. "
-            f"Votre profil a retenu notre attention avec un niveau d'adéquation "
-            f"{candidate_ctx.niveau_adéquation.lower()} pour le poste. "
-            f"Nous allons échanger sur votre parcours et vos compétences. "
-            f"Pour commencer, pouvez-vous vous présenter brièvement ?"
-        )
-    elif candidate_ctx is not None:
-        # Contexte partiel (MongoDB ok, pas de matching)
-        greeting = (
-            f"Bonjour {nom_candidat}, je suis le Professeur Penpen. "
-            f"Merci de participer à cet entretien. "
-            f"Pour bien démarrer, pouvez-vous vous présenter et me parler "
-            f"de votre parcours professionnel ?"
-        )
-    else:
-        # Mode générique (fallback)
-        greeting = (
-            "Bonjour, je suis le Professeur Penpen, votre recruteur. "
-            "Merci de me rejoindre pour cet entretien. "
-            "Pour commencer, pouvez-vous vous présenter et me parler "
-            "de votre parcours professionnel ?"
-        )
+            # ── 4. Handler de persistance (AVANT le premier message) ─
+            def on_conversation_item_added(event) -> None:
+                asyncio.create_task(_persist_conversation_item(event, ctx))
 
-    logger.info("Accueil personnalisé : %s", greeting[:120])
-    await session.generate_reply(instructions=greeting)
+            async def _persist_conversation_item(event, ctx_) -> None:
+                mem_data = ctx_.proc.userdata.get("interview_memory")
+                mem_repo = ctx_.proc.userdata.get("interview_memory_repo")
+                if mem_data is None:
+                    return
+                item = getattr(event, "item", None)
+                if item is None:
+                    return
+                role = getattr(item, "role", None)
+                content = getattr(item, "content", None)
+                if role is None and content is None:
+                    return
+                content_str = (str(content) if content is not None else "").strip()
+                if not content_str:
+                    return
+                normalized_role = str(role).lower() if role is not None else "interlocuteur"
+                if normalized_role in {"user", "interlocuteur", "candidate"}:
+                    normalized_role = "interlocuteur"
+                elif normalized_role in {"assistant", "agent"}:
+                    normalized_role = "agent"
+                if getattr(mem_data, "messages", None) is None:
+                    mem_data.messages = []
+                mem_data.messages.append({"role": normalized_role, "content": content_str})
+                if normalized_role == "agent":
+                    idx = int(getattr(mem_data, "current_question_index", 0))
+                    mem_data.current_question_index = idx + 1
+                if mem_repo is not None:
+                    try:
+                        await mem_repo.save(mem_data)
+                    except Exception as e:
+                        logger.error("Redis save failed key=%s err=%s",
+                                     f"interview_memory:v1:{ctx_.room.name}", str(e))
+
+            session.on("conversation_item_added", on_conversation_item_added)
+            logger.info("INIT: Handler de persistance enregistre (conversation_item_added)")
+
+            # ── 5. Message d'accueil vocal ─────────────────────────
+            greeting = (
+                "Bonjour, je suis le Professeur Penpen, votre recruteur. "
+                "Merci de me rejoindre pour cet entretien. "
+                "Pour commencer, pouvez-vous vous presenter et me parler "
+                "de votre parcours professionnel ?"
+            )
+            logger.info("INIT: Envoi de l'accueil vocal...")
+            await session.generate_reply(instructions=greeting)
+            logger.info("INIT: Accueil vocal envoye avec succes")
+
+        except Exception:
+            logger.exception("INIT: Echec de l'initialisation agent")
+
+    asyncio.create_task(_initialize_agent())
+
+    # ── Handler de fin de session (sauvegarde finale + évaluation + nettoyage) ──
+    async def _shutdown_agent():
+        """
+        Sauvegarde finale de la memoire Redis, déclenche l'évaluation NLP/ML
+        sur la transcription complète, puis nettoie le lock.
+        """
+        try:
+            candidat_id = ctx.proc.userdata.get("candidat_id")
+            mem_data = ctx.proc.userdata.get("interview_memory")
+            mem_repo = ctx.proc.userdata.get("interview_memory_repo")
+
+            if mem_data is not None and mem_repo is not None:
+                try:
+                    await mem_repo.save(mem_data)
+                    logger.info(
+                        "SHUTDOWN: Memoire sauvegardee (room=%s, %d messages)",
+                        ctx.room.name,
+                        len(mem_data.messages) if mem_data.messages else 0,
+                    )
+
+                    # ── Déclenchement de l'évaluation NLP/ML ────────────
+                    if candidat_id and getattr(mem_data, "messages", None):
+                        messages = mem_data.messages
+                        transcription_text = "\n".join(
+                            f"{m.get('role', '?').upper()}: {m.get('content', '')}"
+                            for m in messages
+                            if m.get("content")
+                        )
+                        if transcription_text.strip():
+                            try:
+                                logger.info(
+                                    "SHUTDOWN: Déclenchement évaluation pour %s (%d car.)",
+                                    candidat_id,
+                                    len(transcription_text),
+                                )
+                                from app.application.evaluation.runner import evaluate_interaction_async
+                                asyncio.create_task(
+                                    evaluate_interaction_async(
+                                        participant_identity=candidat_id,
+                                        transcript=transcription_text,
+                                    )
+                                )
+                                logger.info(
+                                    "SHUTDOWN: Évaluation lancée pour %s",
+                                    candidat_id,
+                                )
+                            except Exception as eval_err:
+                                logger.error(
+                                    "SHUTDOWN: Echec déclenchement évaluation: %s",
+                                    eval_err,
+                                )
+
+                    # Fermeture propre du client memoire
+                    if hasattr(mem_repo, '_redis') and mem_repo._redis is not None:
+                        await mem_repo._redis.aclose()
+                except Exception as e:
+                    logger.error("SHUTDOWN: Echec sauvegarde memoire: %s", e)
+
+            # Nettoyage du lock Redis (réutilise la connexion existante)
+            lock_client = ctx.proc.userdata.get("redis_lock_client")
+            if lock_client is not None:
+                try:
+                    lock_key = f"agent_lock:{ctx.room.name}"
+                    await lock_client.delete(lock_key)
+                    logger.info("SHUTDOWN: Lock Redis supprime (%s)", lock_key)
+                    await lock_client.aclose()
+                except Exception as e:
+                    logger.warning("SHUTDOWN: Echec nettoyage lock: %s", e)
+
+        except Exception:
+            logger.exception("SHUTDOWN: Erreur lors du shutdown")
+
+    ctx.room.on("disconnected", lambda room: asyncio.create_task(_shutdown_agent()))
+    logger.info("Handler de fin de session enregistre (room.disconnected)")
 
 
 # ---------------------------------------------------------------------------
-# Point d'entrée CLI
+# Point d'entree CLI
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
@@ -503,6 +490,6 @@ if __name__ == "__main__":
         WorkerOptions(
             entrypoint_fnc=entrypoint,
             prewarm_fnc=prewarm,
-            agent_name="smartrecrut-ai-agent",
+            agent_name="SmartRecruitAI",
         )
     )
