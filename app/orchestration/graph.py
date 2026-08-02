@@ -34,7 +34,7 @@ from langgraph.graph.state import CompiledStateGraph
 
 from app.orchestration.state import RecruitmentState
 from app.agents.sourcing_agent import process_pdf_cv, StructuredCV
-from app.agents.matching_agent import upsert_cv_embedding, match_job_description
+from app.agents.matching_agent import build_matching_profile, upsert_cv_embedding, match_job_description, SHORTLIST_THRESHOLD
 from app.config.database import get_database
 from app.config.vector_db import build_chroma_client
 
@@ -171,8 +171,17 @@ async def node_sourcing(state: RecruitmentState) -> Dict[str, Any]:
     db = get_database()
     candidat_uuid = uuid.uuid4()
 
+    # Identifiant unique du CV : email + nom du fichier (permet plusieurs CVs par personne)
+    cv_filename = str(candidate_path.name) if candidate_path.exists() and candidate_path.is_file() else None
+    cv_lookup_key = cv_filename or email
+
     try:
-        existing = await db.candidats.find_one({"email": email})
+        # Cherche un candidat existant avec le meme email ET le meme fichier CV
+        existing = None
+        if cv_filename:
+            existing = await db.candidats.find_one({"email": email, "cv_filename": cv_filename})
+        if existing is None:
+            existing = await db.candidats.find_one({"email": email})
 
         if existing is None:
             candidat_doc = {
@@ -180,7 +189,9 @@ async def node_sourcing(state: RecruitmentState) -> Dict[str, Any]:
                 "nom": nom,
                 "email": email,
                 "telephone": structured.telephone,
-                "cv_url": None,
+                "cv_url": cv_filename,
+                "cv_filename": cv_filename,
+                "cv_text": cv_source,  # texte brut du CV pour le contexte agent
                 "competences": competences,
                 "profil": structured.profil,
                 "experience_years": structured.experience_years,
@@ -195,39 +206,63 @@ async def node_sourcing(state: RecruitmentState) -> Dict[str, Any]:
             }
             result = await db.candidats.insert_one(candidat_doc)
             candidat_oid = str(result.inserted_id)
-            logger.info("Candidat créé dans MongoDB : %s (%s)", nom, email)
+            logger.info("Candidat créé dans MongoDB : %s (%s) [%s]", nom, email, cv_filename)
         else:
-            candidat_oid = str(existing["_id"])
-            existing_uuid = existing.get("uuid")
-            candidat_uuid = uuid.UUID(existing_uuid) if existing_uuid else uuid.uuid4()
-            await db.candidats.update_one(
-                {"_id": existing["_id"]},
-                {"$set": {
-                    "nom": nom,
-                    "email": email,
-                    "telephone": structured.telephone,
-                    "competences": competences,
-                    "uuid": str(candidat_uuid),
-                    "profil": structured.profil,
-                    "experience_years": structured.experience_years,
-                    "diplomes": structured.diplomes,
-                    "certifications": structured.certifications,
-                    "langues": structured.langues,
-                    "centres_interet": structured.centres_interet,
-                    "localisation": structured.localisation,
-                    "experiences": structured.experiences,
-                }},
-            )
-            logger.info("Candidat existant mis à jour : %s (%s)", nom, email)
+            # Candidat existant avec le meme email : on cree un NOUVEAU document
+            # pour ne pas ecraser le CV precedent (CVs multiples par personne)
+            candidat_doc = {
+                "uuid": str(uuid.uuid4()),  # toujours un UUID frais
+                "nom": nom,
+                "email": email,
+                "telephone": structured.telephone,
+                "cv_url": cv_filename,
+                "cv_filename": cv_filename,
+                "cv_text": cv_source,  # texte brut du CV pour le contexte agent
+                "competences": competences,
+                "profil": structured.profil,
+                "experience_years": structured.experience_years,
+                "diplomes": structured.diplomes,
+                "certifications": structured.certifications,
+                "langues": structured.langues,
+                "centres_interet": structured.centres_interet,
+                "localisation": structured.localisation,
+                "experiences": structured.experiences,
+                "created_at": __import__("datetime").datetime.utcnow(),
+                "evaluations": [],
+            }
+            result = await db.candidats.insert_one(candidat_doc)
+            candidat_oid = str(result.inserted_id)
+            candidat_uuid = uuid.UUID(candidat_doc["uuid"])
+            logger.info("Nouveau CV ajouté pour candidat existant : %s (%s) [%s]", nom, email, cv_filename)
+
+        # Construction du matching_text (profil optimisé pour l'embedding)
+        structured_experiences_graph: list[str] = getattr(structured, "experiences", [])
+        exp_list_graph: list[dict[str, str]] = []
+        for exp in structured_experiences_graph:
+            if isinstance(exp, str):
+                exp_list_graph.append({"poste": exp, "description": "", "entreprise": ""})
+            elif isinstance(exp, dict):
+                exp_list_graph.append(exp)
+
+        candidat_profile_graph = {
+            "profil": structured.profil or "",
+            "competences": competences or [],
+            "experiences": exp_list_graph,
+            "diplomes": structured.diplomes or [],
+            "certifications": structured.certifications or [],
+        }
+        matching_text_graph = build_matching_profile(candidat_profile_graph)
 
         # Vectorisation dans ChromaDB (non-bloquante : si elle échoue, le pipeline continue)
         try:
             await upsert_cv_embedding(
                 cv_text=cv_source,
+                matching_text=matching_text_graph,
                 nom=nom,
                 email=email,
                 cv_url=str(candidate_path) if candidate_path.exists() and candidate_path.is_file() else None,
                 candidat_id=candidat_uuid,
+                competences=competences,
                 client=None,
             )
         except Exception as chroma_err:
@@ -343,11 +378,37 @@ async def node_matching(state: RecruitmentState) -> Dict[str, Any]:
     if score == 0.0:
         logger.warning("Aucun score de matching obtenu (direct + ChromaDB)")
 
-    is_shortlisted = score >= 0.60
+    is_shortlisted = score >= SHORTLIST_THRESHOLD
+    final_score = round(score, 4)
+
+    # Persistance du score en base : le frontend recharge la shortlist
+    # via GET /candidats — sans cette écriture, le score serait perdu
+    # après un rechargement de page (affiché 0.0%).
+    candidat_id = state.get("candidat_id", "")
+    if candidat_id:
+        try:
+            db = get_database()
+            from bson import ObjectId
+            if ObjectId.is_valid(candidat_id):
+                await db.candidats.update_one(
+                    {"_id": ObjectId(candidat_id)},
+                    {
+                        "$set": {
+                            "matching_score": final_score,
+                            "is_shortlisted": is_shortlisted,
+                        }
+                    },
+                )
+                logger.info(
+                    "matching_score persisté pour %s : %.4f (shortlisted=%s)",
+                    candidat_id, final_score, is_shortlisted,
+                )
+        except Exception as e:
+            logger.warning("Impossible de persister matching_score : %s", str(e))
 
     return {
         **state,
-        "matching_score": round(score, 4),
+        "matching_score": final_score,
         "is_shortlisted": is_shortlisted,
         "decision_status": "MATCHED",
         "error": None,

@@ -48,39 +48,47 @@ export default function LiveKitRoomWindow() {
     if (remoteVideoRef.current) remoteVideoRef.current.srcObject = null;
   }, []);
 
-  const handleEndCall = useCallback(async () => {
+  const handleEndCall = useCallback(() => {
     if (isEndingRef.current) return; // anti-double-clic
     isEndingRef.current = true;
 
-    // 1. Construire la transcription depuis le ref
+    // 1. Construire la transcription (best-effort : le backend la relit
+    //    aussi depuis Redis via le room_name si la transcription est vide)
     const messages = transcriptRef.current;
     const transcriptionText = messages
       .map((m) => `${m.role.toUpperCase()}: ${m.content}`)
       .join("\n");
 
-    // 2. Notifier le backend de la fin de l'entretien
+    // 2. Raccrochage IMMÉDIAT : coupe la room LiveKit. Côté worker, le
+    //    handler room.disconnected déclenche la sauvegarde Redis et
+    //    l'évaluation — le pipeline continue donc même si la notification
+    //    HTTP ci-dessous échoue.
+    if (roomRef.current) {
+      try {
+        roomRef.current.disconnect();
+      } catch { /* */ }
+      roomRef.current = null;
+    }
+
+    // 3. Notifie le backend SANS bloquer la fermeture (sendBeacon est
+    //    fire-and-forget : aucun await, la page peut se fermer aussitôt)
     if (cId) {
       try {
-        const res = await fetch(`${API_BASE}/interview/end`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            candidat_id: cId,
-            transcription: transcriptionText,
-            livekit_token: t || "",
-          }),
+        const payload = JSON.stringify({
+          candidat_id: cId,
+          transcription: transcriptionText,
+          livekit_token: t || "",
         });
-        const result = await res.json();
-        console.log("Fin d'entretien notifiée:", result);
+        const blob = new Blob([payload], { type: "application/json" });
+        navigator.sendBeacon(`${API_BASE}/interview/end`, blob);
       } catch (err) {
         console.error("Erreur notification fin entretien:", err);
       }
     }
 
-    // 3. Nettoyage et fermeture
-    await cleanup();
+    // 4. Ferme la fenêtre immédiatement — le clic n'est plus jamais bloqué
     window.close();
-  }, [cId, t, cleanup]);
+  }, [cId, t]);
 
   // Valide le token et récupère l'URL LiveKit
   useEffect(() => {

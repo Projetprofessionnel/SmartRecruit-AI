@@ -23,7 +23,11 @@ import numpy as np
 from sentence_transformers import SentenceTransformer
 
 from app.config.database import get_database
-from app.config.vector_db import get_cv_collection, build_chroma_client, CV_COLLECTION_NAME
+from app.config.vector_db import (
+    get_shared_chroma_client,
+    get_cv_collection,
+    CV_COLLECTION_NAME,
+)
 
 logger = logging.getLogger("smartrecrut-ai-agent")
 
@@ -33,6 +37,12 @@ from chromadb.api.models.Collection import Collection as ChromaCollection
 # ---------------------------------------------------------------------------
 # Cache global (préchargé au démarrage du worker via prewarm)
 # ---------------------------------------------------------------------------
+# IMPORTANT — Un SEUL client ChromaDB par processus :
+#   build_chroma_client() ne doit PAS être appelé ici. Le worker et les autres
+#   modules partagent le singleton défini dans app/config/vector_db.py.
+#   Créer un second PersistentClient sur le même répertoire verrouille le
+#   SQLite sous-jacent (chroma.sqlite3) et provoque les "déconnexions"
+#   ChromaDB intermittentes observées.
 _EMBEDDING_MODEL: Optional[SentenceTransformer] = None
 _CHROMA_CLIENT: Optional[ClientAPI] = None
 _CHROMA_COLLECTION: Optional[ChromaCollection] = None
@@ -58,11 +68,14 @@ def preload_chroma() -> tuple[ClientAPI, ChromaCollection]:
 
     Appelée depuis le prewarm() du worker LiveKit.
     Retourne (client, collection).
+
+    NB : réutilise le singleton du processus (get_shared_chroma_client) au
+    lieu de créer un nouveau PersistentClient.
     """
     global _CHROMA_CLIENT, _CHROMA_COLLECTION
     if _CHROMA_CLIENT is None:
         logger.info("Preloading ChromaDB client and collection...")
-        _CHROMA_CLIENT = build_chroma_client()
+        _CHROMA_CLIENT = get_shared_chroma_client()
         _CHROMA_COLLECTION = get_cv_collection(
             client=_CHROMA_CLIENT,
             collection_name=CV_COLLECTION_NAME,

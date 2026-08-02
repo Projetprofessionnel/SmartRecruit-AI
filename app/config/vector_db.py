@@ -29,12 +29,23 @@ _DEFAULT_CHROMA_PERSIST_DIR = "./chroma_db"
 # le client B ne voit PAS les données écrites par A.
 # => TOUT le code doit utiliser le MÊME client singleton.
 #
-# La collection, en revanche, est résolue à chaque appel via
-# get_or_create_collection(name=collection_name) sur le client singleton.
-# Cela permet de travailler avec plusieurs collections (cv_embeddings,
-# eval_benchmarks, etc.) sans conflit.
+# CRITIQUE — "ChromaDB se déconnecte" :
+#   ChromaDB en mode PersistentClient stocke ses données dans une base
+#   SQLite (chroma.sqlite3). Ouvrir PLUSIEURS PersistentClient sur le
+#   MÊME répertoire (même processus, ou processus concurrents) provoque
+#   des verrous SQLite intermittents ("database is locked"), des fuites
+#   de handlers et des échecs qui ressemblent à des déconnexions.
+#
+#   Avant ce correctif, GET /system/status créait UN NOUVEAU client à
+#   chaque poll (toutes les 5s) et app/config/context.py en créait un
+#   second dans le worker. On garantit désormais :
+#     1. Un seul client par processus (singleton strict).
+#     2. Les collections sont résolues UNE SEULE fois puis mises en cache.
+#     3. Le check de statut réutilise le singleton (chroma_heartbeat).
+#     4. Fermeture propre au shutdown (close_chroma_client).
 # ────────────────────────────────────────────────────────────────────────
 _CHROMA_CLIENT: Optional[ClientAPI] = None
+_CHROMA_COLLECTIONS: dict[str, Collection] = {}
 
 
 def get_chroma_persist_dir() -> str:
@@ -68,6 +79,11 @@ def get_chroma_config() -> Optional[Dict[str, Any]]:
 def build_chroma_client(persist_dir: Optional[str] = None) -> ClientAPI:
     """
     Construit un client ChromaDB.
+
+    AVERTISSEMENT : ne pas appeler cette fonction à la légère.
+    Préférer get_shared_chroma_client() / get_chroma_client_and_collection()
+    qui réutilisent le singleton du processus. Créer des clients en boucle
+    sur le même répertoire persistant provoque des verrous SQLite.
 
     Mode cloud (HTTP):
       - Si CHROMA_HOST est défini dans l'environnement, utilise HttpClient
@@ -105,6 +121,59 @@ def build_chroma_client(persist_dir: Optional[str] = None) -> ClientAPI:
         return client
 
 
+def get_shared_chroma_client() -> ClientAPI:
+    """
+    Retourne le client ChromaDB SINGLETON du processus (le crée une fois).
+
+    C'est le seul chemin recommandé pour obtenir le client : il garantit
+    qu'il n'existe qu'UN SEUL PersistentClient par processus, ce qui évite
+    les verrous SQLite et les "déconnexions" ChromaDB.
+    """
+    global _CHROMA_CLIENT
+    if _CHROMA_CLIENT is None:
+        logger.info("Initialisation du singleton ChromaDB (client)...")
+        _CHROMA_CLIENT = build_chroma_client()
+        logger.info("Singleton client ChromaDB prêt.")
+    return _CHROMA_CLIENT
+
+
+def chroma_heartbeat() -> bool:
+    """
+    Vérifie la connectivité ChromaDB en réutilisant le client singleton.
+
+    Utilisé par GET /system/status (poll toutes les 5s). Avant, chaque poll
+    créait un NOUVEAU PersistentClient sur le même dossier, ce qui verrouillait
+    le SQLite sous-jacent et donnait l'impression que ChromaDB "se déconnectait".
+    """
+    try:
+        client = get_shared_chroma_client()
+        client.heartbeat()
+        return True
+    except Exception as e:
+        logger.warning("ChromaDB heartbeat échoué: %s", str(e))
+        return False
+
+
+def close_chroma_client() -> None:
+    """
+    Ferme proprement le client singleton (à appeler UNIQUEMENT au shutdown).
+
+    Après cet appel, le module redevient réinitialisable (lazy) : le prochain
+    appel à get_shared_chroma_client() créera un nouveau client.
+    """
+    global _CHROMA_CLIENT
+    if _CHROMA_CLIENT is not None:
+        try:
+            clear = getattr(_CHROMA_CLIENT, "clear_system_cache", None)
+            if callable(clear):
+                clear()
+        except Exception as e:
+            logger.debug("clear_system_cache ChromaDB échoué: %s", str(e))
+    _CHROMA_CLIENT = None
+    _CHROMA_COLLECTIONS.clear()
+    logger.info("Singleton client ChromaDB fermé.")
+
+
 def get_chroma_client_and_collection(
     client: Optional[ClientAPI] = None,
     collection_name: str = CV_COLLECTION_NAME,
@@ -115,9 +184,9 @@ def get_chroma_client_and_collection(
     Garanties :
     - Le **client** est un singleton (partagé globalement) pour éviter les
       problèmes de cache mémoire ChromaDB.
-    - La **collection** est résolue à chaque appel via get_or_create_collection().
-      Cela permet de travailler avec plusieurs collections (cv_embeddings,
-      eval_benchmarks, etc.) en toute sécurité.
+    - La **collection** est résolue UNE SEULE FOIS puis mise en cache :
+      on évite un get_or_create_collection() à chaque appel (coût + risque
+      de verrou sur le catalogue SQLite).
 
     Retourne (client, collection) — les deux garantis non-None.
     """
@@ -130,12 +199,15 @@ def get_chroma_client_and_collection(
     global _CHROMA_CLIENT
 
     if _CHROMA_CLIENT is None:
-        logger.info("Initialisation du singleton ChromaDB (client)...")
-        _CHROMA_CLIENT = build_chroma_client()
-        logger.info("Singleton client ChromaDB prêt.")
+        _CHROMA_CLIENT = get_shared_chroma_client()
 
-    # Résout la collection dynamiquement (permet plusieurs collections)
+    # Collection mise en cache : un seul get_or_create par nom de collection
+    cached_collection = _CHROMA_COLLECTIONS.get(collection_name)
+    if cached_collection is not None:
+        return _CHROMA_CLIENT, cached_collection
+
     collection = _CHROMA_CLIENT.get_or_create_collection(name=collection_name)
+    _CHROMA_COLLECTIONS[collection_name] = collection
 
     logger.debug(
         "Collection '%s' obtenue sur client singleton (count=%d).",
@@ -188,12 +260,19 @@ def get_chroma_count(
 def reset_chroma_client() -> None:
     """
     Réinitialise le singleton client ChromaDB (utile pour les tests ou le rechargement).
+
+    Utilise le même nettoyage que close_chroma_client() mais sans fermer
+    définitivement : le client est simplement libéré et sera recréé au
+    prochain appel.
     """
     global _CHROMA_CLIENT
     if _CHROMA_CLIENT is not None:
         try:
-            del _CHROMA_CLIENT
+            clear = getattr(_CHROMA_CLIENT, "clear_system_cache", None)
+            if callable(clear):
+                clear()
         except Exception:
             pass
     _CHROMA_CLIENT = None
+    _CHROMA_COLLECTIONS.clear()
     logger.info("Singleton client ChromaDB réinitialisé.")

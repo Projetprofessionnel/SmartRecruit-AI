@@ -30,8 +30,9 @@ from app.services.eval_rag_service import (
     extract_qa_pairs,
     build_rag_context_for_question,
     RagContext,
+    TOP_K,
 )
-from app.infrastructure.providers.llm import build_llm
+from app.infrastructure.providers.gemini_llm import build_evaluation_llm
 from app.config.database import get_database
 from app.models.schemas import EvaluationSchema
 
@@ -41,7 +42,74 @@ logger = logging.getLogger("smartrecrut-ai-agent")
 # Constantes
 # ---------------------------------------------------------------------------
 
-RAG_TOP_K = 3
+# Nombre de cas étalonnés à inclure par question — configurable via
+# la variable d'environnement RAG_TOP_K (voir eval_rag_service.TOP_K).
+RAG_TOP_K: int = TOP_K
+
+
+# ---------------------------------------------------------------------------
+# Résolution du candidat
+# ---------------------------------------------------------------------------
+
+async def resolve_candidat_doc(identity: str) -> Optional[dict[str, Any]]:
+    """
+    Résout un identifiant candidat (ObjectId, uuid ou email) vers le document MongoDB.
+
+    Ordre de résolution :
+      1. ObjectId (mongo _id complets)
+      2. Champ uuid (uuid ChromaDB)
+      3. Champ email
+
+    Returns:
+        Le document candidat MongoDB, ou None si introuvable.
+    """
+    if not identity or not identity.strip():
+        return None
+
+    db = get_database()
+    from bson import ObjectId
+
+    identity = identity.strip()
+
+    # 1) ObjectId
+    if ObjectId.is_valid(identity):
+        doc = await db.candidats.find_one({"_id": ObjectId(identity)})
+        if doc is not None:
+            return doc
+
+    # 2) Préfixe ObjectId — le room_name LiveKit tronque l'ObjectId à 12 chars
+    #    (format recrut-XXXX-interview). On cherche par préfixe hex.
+    hex_chars = set("0123456789abcdefABCDEF")
+    if len(identity) >= 6 and all(c in hex_chars for c in identity):
+        try:
+            import re
+            cursor = db.candidats.find(
+                {
+                    "$expr": {
+                        "$regexMatch": {
+                            "input": {"$toString": "$_id"},
+                            "pattern": f"^{re.escape(identity)}",
+                        }
+                    }
+                }
+            ).limit(1)
+            docs = [d async for d in cursor]
+            if docs:
+                return docs[0]
+        except Exception as e:
+            logger.debug("Recherche par préfixe ObjectId échouée pour %s: %s", identity, str(e))
+
+    # 3) uuid
+    doc = await db.candidats.find_one({"uuid": identity})
+    if doc is not None:
+        return doc
+
+    # 4) email
+    doc = await db.candidats.find_one({"email": identity})
+    if doc is not None:
+        return doc
+
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -56,20 +124,23 @@ class QuestionEvaluation:
     reponse: str
     rag_context: RagContext
 
-    # Scores attribués par le LLM
-    score_pertinence: float = 5.0
-    score_clarte: float = 5.0
-    score_coherence: float = 5.0
-    score_maitrise_technique: float = 5.0
-    score_soft_skills: float = 5.0
-    score_argumentation: float = 5.0
+    # Scores attribués par le LLM (None si l'évaluation a échoué)
+    score_pertinence: Optional[float] = None
+    score_clarte: Optional[float] = None
+    score_coherence: Optional[float] = None
+    score_maitrise_technique: Optional[float] = None
+    score_soft_skills: Optional[float] = None
+    score_argumentation: Optional[float] = None
 
     # Feedback qualitatif
     commentaire: str = ""
     forces: list[str] = field(default_factory=list)
     faiblesses: list[str] = field(default_factory=list)
 
-    def to_scores_dict(self) -> dict[str, float]:
+    # Erreur d'évaluation LLM (si présente, les scores restent None)
+    evaluation_error: str = ""
+
+    def to_scores_dict(self) -> dict[str, Optional[float]]:
         return {
             "score_pertinence": self.score_pertinence,
             "score_clarte": self.score_clarte,
@@ -79,9 +150,23 @@ class QuestionEvaluation:
             "score_argumentation": self.score_argumentation,
         }
 
+    def is_evaluated(self) -> bool:
+        """True si tous les scores ont été attribués par le LLM."""
+        return (
+            self.score_pertinence is not None
+            and self.score_clarte is not None
+            and self.score_coherence is not None
+            and self.score_maitrise_technique is not None
+            and self.score_soft_skills is not None
+            and self.score_argumentation is not None
+        )
+
     def moyenne(self) -> float:
-        scores = self.to_scores_dict()
-        return sum(scores.values()) / len(scores)
+        """Moyenne des scores attribués (ignore les critères None)."""
+        scores = [s for s in self.to_scores_dict().values() if s is not None]
+        if not scores:
+            return 0.0
+        return sum(scores) / len(scores)
 
 
 @dataclass
@@ -111,17 +196,30 @@ class EvaluationReport:
     recommandation: str = "En attente"
 
     def compute_averages(self) -> None:
-        """Calcule les moyennes globales à partir des évaluations individuelles."""
-        if not self.evaluations:
+        """
+        Calcule les moyennes globales à partir des évaluations individuelles.
+
+        Les évaluations dont les scores sont None (échec LLM) sont exclues :
+        chaque critère est moyenné sur le nombre d'évaluations qui l'ont produit.
+        """
+        evaluated = [e for e in self.evaluations if e.is_evaluated()]
+        if not evaluated:
             return
 
-        n = len(self.evaluations)
-        self.moyenne_pertinence = sum(e.score_pertinence for e in self.evaluations) / n
-        self.moyenne_clarte = sum(e.score_clarte for e in self.evaluations) / n
-        self.moyenne_coherence = sum(e.score_coherence for e in self.evaluations) / n
-        self.moyenne_maitrise_technique = sum(e.score_maitrise_technique for e in self.evaluations) / n
-        self.moyenne_soft_skills = sum(e.score_soft_skills for e in self.evaluations) / n
-        self.moyenne_argumentation = sum(e.score_argumentation for e in self.evaluations) / n
+        def _mean(getter) -> float:
+            values = [getter(e) for e in evaluated]
+            values = [v for v in values if v is not None]
+            if not values:
+                return 0.0
+            return sum(values) / len(values)
+
+        n = len(evaluated)
+        self.moyenne_pertinence = _mean(lambda e: e.score_pertinence)
+        self.moyenne_clarte = _mean(lambda e: e.score_clarte)
+        self.moyenne_coherence = _mean(lambda e: e.score_coherence)
+        self.moyenne_maitrise_technique = _mean(lambda e: e.score_maitrise_technique)
+        self.moyenne_soft_skills = _mean(lambda e: e.score_soft_skills)
+        self.moyenne_argumentation = _mean(lambda e: e.score_argumentation)
         self.moyenne_generale = (
             self.moyenne_pertinence
             + self.moyenne_clarte
@@ -129,7 +227,7 @@ class EvaluationReport:
             + self.moyenne_maitrise_technique
             + self.moyenne_soft_skills
             + self.moyenne_argumentation
-        ) / 6
+        ) / 6 if n > 0 else 0.0
 
     def to_persist_dict(self, transcript: str) -> dict[str, Any]:
         """
@@ -190,10 +288,12 @@ MÉTHODE D'ÉVALUATION :
 Tu reçois :
 1. Une QUESTION posée au candidat
 2. La RÉPONSE du candidat
-3. Des CAS ÉTALONNÉS (3) qui sont les références les plus proches de cette question
+3. Des CAS ÉTALONNÉS (un ou plusieurs) qui sont les références les plus proches de cette question
 
 Tu dois évaluer la réponse du candidat en la COMPARANT aux cas étalonnés fournis.
 Utilise ces références comme barème d'étalonnage pour chaque critère.
+Si aucun cas étalonné n'est fourni, évalue la réponse selon les critères définis,
+uniquement à partir de tes connaissances générales, sans inventer de référence.
 
 CRITÈRES D'ÉVALUATION (note sur 10) :
 
@@ -300,19 +400,12 @@ async def _evaluate_single_qa(
     Returns:
         QuestionEvaluation avec les scores et le feedback.
     """
-    # Construit le contexte RAG
-    rag_context = build_rag_context_for_question(question, top_k=RAG_TOP_K)
+    # Construit le contexte RAG (la réponse est incluse dans l'embedding de
+    # requête pour rester symétrique avec l'index question+réponse)
+    rag_context = build_rag_context_for_question(question, top_k=RAG_TOP_K, answer=reponse)
 
     # Construit le prompt
     prompt = _build_evaluation_prompt(question, reponse, rag_context)
-
-    # Appel LLM
-    llm = build_llm()
-    from livekit.agents.llm.chat_context import ChatContext
-
-    chat_ctx = ChatContext.empty()
-    chat_ctx.add_message(role="system", content=SYSTEM_PROMPT)
-    chat_ctx.add_message(role="user", content=prompt)
 
     eval_result = QuestionEvaluation(
         question=question,
@@ -321,34 +414,43 @@ async def _evaluate_single_qa(
     )
 
     try:
-        async with llm.chat(chat_ctx=chat_ctx) as stream:
-            chunks: list[str] = []
-            async for chunk in stream:
-                delta = getattr(chunk, "delta", None)
-                if delta is not None:
-                    content = getattr(delta, "content", None)
-                    if isinstance(content, str) and content:
-                        chunks.append(content)
-
-        raw_text = "".join(chunks).strip()
+        # Appel LLM Gemini 3.1 Pro Preview (RAG Few-Shot)
+        llm = build_evaluation_llm()
+        raw_text = await llm.generate(
+            system_prompt=SYSTEM_PROMPT,
+            user_prompt=prompt,
+        )
+        raw_text = raw_text.strip()
         parsed = json.loads(_extract_json_object(raw_text))
 
-        eval_result.score_pertinence = float(parsed.get("score_pertinence", 5.0))
-        eval_result.score_clarte = float(parsed.get("score_clarte", 5.0))
-        eval_result.score_coherence = float(parsed.get("score_coherence", 5.0))
-        eval_result.score_maitrise_technique = float(parsed.get("score_maitrise_technique", 5.0))
-        eval_result.score_soft_skills = float(parsed.get("score_soft_skills", 5.0))
-        eval_result.score_argumentation = float(parsed.get("score_argumentation", 5.0))
+        # Bornage des scores sur 0-10 ; champ absent → scores None (question
+        # considérée comme non évaluée, exclue des moyennes).
+        def _score(value: Any) -> Optional[float]:
+            try:
+                score = float(value)
+            except (TypeError, ValueError):
+                return None
+            return max(0.0, min(10.0, score))
+
+        eval_result.score_pertinence = _score(parsed.get("score_pertinence"))
+        eval_result.score_clarte = _score(parsed.get("score_clarte"))
+        eval_result.score_coherence = _score(parsed.get("score_coherence"))
+        eval_result.score_maitrise_technique = _score(parsed.get("score_maitrise_technique"))
+        eval_result.score_soft_skills = _score(parsed.get("score_soft_skills"))
+        eval_result.score_argumentation = _score(parsed.get("score_argumentation"))
         eval_result.commentaire = str(parsed.get("commentaire", ""))
         eval_result.forces = parsed.get("forces", [])
         eval_result.faiblesses = parsed.get("faiblesses", [])
+        eval_result.evaluation_error = ""
 
     except Exception as e:
         logger.error(
             "Évaluation LLM échouée pour la question (%.50s...): %s",
             question, str(e),
         )
-        # En cas d'échec, les scores par défaut (5.0) sont conservés
+        # En cas d'échec, les scores restent None : la question est marquée
+        # comme non évaluée et sera exclue des moyennes globales.
+        eval_result.evaluation_error = str(e)[:200]
         eval_result.commentaire = f"Erreur lors de l'évaluation LLM : {str(e)[:100]}"
 
     return eval_result
@@ -412,18 +514,12 @@ async def _generate_synthese(
             scores_dict.setdefault(k, []).append(v)
 
     for k, v_list in scores_dict.items():
-        if v_list:
-            resume_lines.append(f"  {k} : {sum(v_list)/len(v_list):.2f}/10")
+        # Ignore les critères None (évaluations échouées)
+        numeric_scores = [v for v in v_list if v is not None]
+        if numeric_scores:
+            resume_lines.append(f"  {k} : {sum(numeric_scores)/len(numeric_scores):.2f}/10")
 
     resume_text = "\n".join(resume_lines)
-
-    # Appel LLM
-    llm = build_llm()
-    from livekit.agents.llm.chat_context import ChatContext
-
-    chat_ctx = ChatContext.empty()
-    chat_ctx.add_message(role="system", content=SYNTHESE_PROMPT)
-    chat_ctx.add_message(role="user", content=resume_text)
 
     default_result = {
         "synthese_globale": "Synthèse générée automatiquement à partir des scores.",
@@ -434,16 +530,13 @@ async def _generate_synthese(
     }
 
     try:
-        async with llm.chat(chat_ctx=chat_ctx) as stream:
-            chunks: list[str] = []
-            async for chunk in stream:
-                delta = getattr(chunk, "delta", None)
-                if delta is not None:
-                    content = getattr(delta, "content", None)
-                    if isinstance(content, str) and content:
-                        chunks.append(content)
-
-        raw_text = "".join(chunks).strip()
+        # Appel LLM Gemini 3.1 Pro Preview (synthèse globale)
+        llm = build_evaluation_llm()
+        raw_text = await llm.generate(
+            system_prompt=SYNTHESE_PROMPT,
+            user_prompt=resume_text,
+        )
+        raw_text = raw_text.strip()
         parsed = json.loads(_extract_json_object(raw_text))
 
         return {
@@ -521,16 +614,22 @@ async def evaluate_interview(
         )
         evaluations.append(eval_result)
 
-        logger.info(
-            "  → Scores : p=%.1f c=%.1f co=%.1f mt=%.1f ss=%.1f a=%.1f | moyenne=%.1f",
-            eval_result.score_pertinence,
-            eval_result.score_clarte,
-            eval_result.score_coherence,
-            eval_result.score_maitrise_technique,
-            eval_result.score_soft_skills,
-            eval_result.score_argumentation,
-            eval_result.moyenne(),
-        )
+        if eval_result.is_evaluated():
+            logger.info(
+                "  → Scores : p=%.1f c=%.1f co=%.1f mt=%.1f ss=%.1f a=%.1f | moyenne=%.1f",
+                eval_result.score_pertinence,
+                eval_result.score_clarte,
+                eval_result.score_coherence,
+                eval_result.score_maitrise_technique,
+                eval_result.score_soft_skills,
+                eval_result.score_argumentation,
+                eval_result.moyenne(),
+            )
+        else:
+            logger.warning(
+                "  → Question non évaluée (erreur LLM : %.80s)",
+                eval_result.evaluation_error or "scores absents",
+            )
 
     # ── 4) Agrégation et synthèse ─────────────────────────────────
     report = EvaluationReport(
@@ -559,39 +658,105 @@ async def evaluate_interview(
 
     try:
         db = get_database()
-        candidat_email = participant_identity.strip()
-        candidat_nom = participant_identity.strip()
 
-        await db.candidats.update_one(
-            {"email": candidat_email},
-            {
-                "$push": {"evaluations": evaluation_dict},
-                "$setOnInsert": {
-                    "nom": candidat_nom,
-                    "email": candidat_email,
-                    "telephone": None,
-                    "cv_url": None,
-                    "competences": [],
-                    "created_at": datetime.now(timezone.utc),
+        # Résout le vrai document candidat (ObjectId complet, uuid ou email).
+        # participant_identity peut être un ObjectId tronqué provenant du
+        # room_name (ex: recrut-abc123def456-interview) : la résolution
+        # via un ObjectId partiel échoue, on tente donc aussi par uuid/email.
+        candidat_doc = await resolve_candidat_doc(participant_identity)
+
+        if candidat_doc is not None:
+            candidat_email = candidat_doc.get("email") or participant_identity.strip()
+            candidat_nom = candidat_doc.get("nom") or participant_identity.strip()
+            candidat_oid = candidat_doc.get("_id")
+
+            await db.candidats.update_one(
+                {"_id": candidat_oid},
+                {
+                    "$push": {"evaluations": evaluation_dict},
+                    "$set": {
+                        "decision_status": "EVALUATED",
+                        "evaluation_status": "done",
+                        "evaluation_scores": {
+                            "score_pertinence": round(report.moyenne_pertinence, 2),
+                            "score_clarte": round(report.moyenne_clarte, 2),
+                            "score_coherence": round(report.moyenne_coherence, 2),
+                            "score_maitrise_technique": round(report.moyenne_maitrise_technique, 2),
+                            "score_soft_skills": round(report.moyenne_soft_skills, 2),
+                            "score_argumentation": round(report.moyenne_argumentation, 2),
+                        },
+                        "decision": report.recommandation,
+                    },
                 },
-            },
-            upsert=True,
-        )
+            )
+            logger.info(
+                "Rapport RAG Few-Shot persisté dans MongoDB pour %s (id=%s, "
+                "moyennes : p=%.2f c=%.2f co=%.2f mt=%.2f ss=%.2f a=%.2f | général=%.2f)",
+                candidat_email,
+                evaluation_id,
+                report.moyenne_pertinence,
+                report.moyenne_clarte,
+                report.moyenne_coherence,
+                report.moyenne_maitrise_technique,
+                report.moyenne_soft_skills,
+                report.moyenne_argumentation,
+                report.moyenne_generale,
+            )
+        else:
+            # Fallback : candidat inconnu → on crée un document via l'email
+            candidat_email = participant_identity.strip()
+            candidat_nom = participant_identity.strip()
+
+            await db.candidats.update_one(
+                {"email": candidat_email},
+                {
+                    "$push": {"evaluations": evaluation_dict},
+                    "$set": {
+                        "decision_status": "EVALUATED",
+                        "evaluation_scores": {
+                            "score_pertinence": round(report.moyenne_pertinence, 2),
+                            "score_clarte": round(report.moyenne_clarte, 2),
+                            "score_coherence": round(report.moyenne_coherence, 2),
+                            "score_maitrise_technique": round(report.moyenne_maitrise_technique, 2),
+                            "score_soft_skills": round(report.moyenne_soft_skills, 2),
+                            "score_argumentation": round(report.moyenne_argumentation, 2),
+                        },
+                        "decision": report.recommandation,
+                    },
+                    "$setOnInsert": {
+                        "nom": candidat_nom,
+                        "email": candidat_email,
+                        "telephone": None,
+                        "cv_url": None,
+                        "competences": [],
+                        "created_at": datetime.now(timezone.utc),
+                    },
+                },
+                upsert=True,
+            )
+            logger.info(
+                "Rapport RAG Few-Shot persisté (candidat créé) pour %s (id=%s)",
+                candidat_email,
+                evaluation_id,
+            )
 
         logger.info(
-            "Rapport RAG Few-Shot persisté dans MongoDB pour %s (id=%s, "
-            "moyennes : p=%.2f c=%.2f co=%.2f mt=%.2f ss=%.2f a=%.2f | général=%.2f)",
+            "✓ ÉVALUATION TERMINÉE — candidat=%s (%s) | moyenne générale=%.2f/10 | "
+            "recommandation=%s | scores: pertinence=%.1f, clarté=%.1f, cohérence=%.1f, "
+            "maîtrise technique=%.1f, soft skills=%.1f, argumentation=%.1f | "
+            "rapport id=%s",
+            candidat_nom,
             candidat_email,
-            evaluation_id,
+            report.moyenne_generale,
+            report.recommandation,
             report.moyenne_pertinence,
             report.moyenne_clarte,
             report.moyenne_coherence,
             report.moyenne_maitrise_technique,
             report.moyenne_soft_skills,
             report.moyenne_argumentation,
-            report.moyenne_generale,
+            evaluation_id,
         )
-
         return evaluation_id
 
     except Exception as e:

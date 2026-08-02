@@ -22,6 +22,7 @@ import importlib
 import json
 import logging
 import os
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 from dotenv import load_dotenv
@@ -86,6 +87,23 @@ def _build_candidate_context(candidat_id: str, job_description: str) -> Any:
 def _get_candidate_dynamic_context_type() -> Any:
     mod = _lazy_import("app.config.context")
     return mod.CandidateDynamicContext
+
+
+def _get_database() -> Any:
+    """Retourne la base MongoDB (lazy import pour le worker LiveKit)."""
+    mod = _lazy_import("app.config.database")
+    return mod.get_database()
+
+
+def _get_interview_context_type() -> Any:
+    mod = _lazy_import("app.infrastructure.providers.context")
+    return mod.InterviewContext
+
+
+def _resolve_candidat_doc(identity: str) -> Any:
+    """Délègue à evaluation_agent.resolve_candidat_doc (résolution ObjectId/uuid/email/préfixe)."""
+    mod = _lazy_import("app.agents.evaluation_agent")
+    return mod.resolve_candidat_doc(identity)
 
 
 def _build_redis_client() -> "AsyncRedis":
@@ -197,6 +215,11 @@ def _extract_candidat_id_from_participant(participant) -> Optional[str]:
 # ---------------------------------------------------------------------------
 
 def _load_job_description_text() -> str:
+    """
+    Charge la fiche de poste en fallback (si MongoDB est vide) :
+      1. data/job_description.txt (ancien chemin)
+      2. Le premier PDF/TXT du dossier data/job_description/
+    """
     try:
         jd_path = os.path.join(os.getcwd(), DEFAULT_JOB_DESCRIPTION_PATH)
         if os.path.isfile(jd_path):
@@ -204,6 +227,35 @@ def _load_job_description_text() -> str:
                 return f.read().strip()
     except Exception as e:
         logger.warning("Impossible de charger la fiche de poste: %s", str(e))
+
+    # Fallback : scanne data/job_description/ (PDF ou TXT)
+    try:
+        jd_dir = os.path.join(os.getcwd(), "data", "job_description")
+        if os.path.isdir(jd_dir):
+            candidates = sorted(os.listdir(jd_dir))
+            for filename in candidates:
+                if not filename.lower().endswith((".pdf", ".txt", ".md")):
+                    continue
+                filepath = os.path.join(jd_dir, filename)
+                try:
+                    if filename.lower().endswith(".pdf"):
+                        from app.agents.sourcing_agent import extract_text_from_pdf
+                        text = extract_text_from_pdf(Path(filepath))
+                    else:
+                        with open(filepath, "r", encoding="utf-8") as f:
+                            text = f.read()
+                    text = (text or "").strip()
+                    if text:
+                        logger.info(
+                            "Fiche de poste chargée (fallback dossier): %s (%d car.)",
+                            filename, len(text),
+                        )
+                        return text
+                except Exception as e:
+                    logger.warning("Échec lecture JD fallback %s: %s", filename, str(e))
+    except Exception as e:
+        logger.warning("Scan fallback data/job_description échoué: %s", str(e))
+
     return ""
 
 
@@ -329,15 +381,96 @@ async def entrypoint(ctx: JobContext) -> None:
             )
 
             # ── 2. Contexte RAG (candidat + CV + JD) ───────────────
-            logger.info("INIT: Contexte RAG (skip temporaire)")
+            # Résout le vrai document candidat en MongoDB à partir du préfixe
+            # extrait du room_name (ObjectId tronqué), de l'uuid ou de l'email.
+            candidat_id = ctx.proc.userdata.get("candidat_id")
+            candidat_doc = None
+            if candidat_id:
+                try:
+                    candidat_doc = await _resolve_candidat_doc(candidat_id)
+                except Exception as e:
+                    logger.warning("INIT: Échec résolution candidat %s: %s", candidat_id, str(e))
+
             chat_ctx = None
             candidate_ctx = None
+            candidat_nom = "Candidat"
+
+            if candidat_doc is not None:
+                # ID MongoDB complet pour le contexte dynamique (ChromaDB lookup)
+                full_candidat_id = str(candidat_doc.get("_id", candidat_id))
+                ctx.proc.userdata["candidat_id"] = full_candidat_id
+                candidat_nom = candidat_doc.get("nom") or "Candidat"
+                ctx.proc.userdata["candidat_nom"] = candidat_nom
+
+                # 2a. Fiche de poste depuis MongoDB (la plus récente) sinon fallback TXT
+                job_description = ""
+                try:
+                    db = _get_database()
+                    jd_doc = await db.job_descriptions.find_one(
+                        {}, sort=[("created_at", -1)]
+                    )
+                    if jd_doc and jd_doc.get("texte"):
+                        job_description = jd_doc["texte"]
+                except Exception as e:
+                    logger.warning("INIT: JD MongoDB indisponible: %s", str(e))
+                if not job_description:
+                    job_description = _load_job_description_text()
+
+                # 2b. Texte CV du candidat stocké en base (si présent)
+                cv_text = candidat_doc.get("cv_text") or ""
+
+                # 2c. Contexte dynamique candidat (MongoDB + ChromaDB → score, compétences)
+                try:
+                    candidate_ctx = await _build_candidate_context(
+                        candidat_id=full_candidat_id,
+                        job_description=job_description or "",
+                    )
+                except Exception as e:
+                    logger.warning("INIT: build_candidate_context échoué: %s", str(e))
+                    candidate_ctx = None
+
+                # 2d. Contexte RAG statique (CV brut + JD) — priorité au CV
+                #     stocké en base, sinon fallback sur le premier CV de data/cvs/
+                try:
+                    if not cv_text:
+                        interview_context_data = _load_interview_context(data_dir="data")
+                        cv_text = interview_context_data.cv_text
+                except Exception as e:
+                    logger.warning("INIT: chargement CV fallback échoué: %s", str(e))
+
+                InterviewContextType = _get_interview_context_type()
+                chat_ctx = InterviewContextType(
+                    cv_text=cv_text,
+                    job_description_text=job_description,
+                )
+                logger.info(
+                    "INIT: Candidat résolu %s (%s) — JD=%d car., CV=%d car., candidate_ctx=%s",
+                    candidat_nom,
+                    full_candidat_id,
+                    len(job_description),
+                    len(cv_text),
+                    "OK" if candidate_ctx else "None",
+                )
+            else:
+                # Fallback : aucun candidat résolu → entretien général basé sur data/
+                try:
+                    interview_context_data = _load_interview_context(data_dir="data")
+                    InterviewContextType = _get_interview_context_type()
+                    chat_ctx = InterviewContextType(
+                        cv_text=interview_context_data.cv_text,
+                        job_description_text=interview_context_data.job_description_text,
+                    )
+                except Exception as e:
+                    logger.warning("INIT: contexte fallback échoué: %s", str(e))
 
             ctx.proc.userdata["chat_ctx"] = chat_ctx
             ctx.proc.userdata["candidate_ctx"] = candidate_ctx
 
             # ── 3. Injection unique dans l'agent ───────────────────
-            agent.refresh_context(
+            # Utilise update_instructions() (async) pour propager réellement
+            # le prompt au LLM — sans cela le modèle continue avec l'ancien
+            # prompt minimal et peut s'inventer une autre identité.
+            await agent.refresh_context(
                 chat_ctx=chat_ctx,
                 interview_memory=interview_memory,
                 candidate_ctx=candidate_ctx,
@@ -390,14 +523,27 @@ async def entrypoint(ctx: JobContext) -> None:
             logger.info("INIT: Handler de persistance enregistre (conversation_item_added)")
 
             # ── 5. Message d'accueil vocal ─────────────────────────
+            # Professeur Penpen est LE recruteur : c'est lui qui ouvre la
+            # conversation en saluant d'abord le candidat (formule de
+            # politesse personnalisée avec son nom) avant de passer aux
+            # questions. Le persona et le déroulement de l'entretien sont
+            # portés par le system prompt injecté plus haut.
+            #
+            # Utilise session.say() (et non generate_reply) : le texte est
+            # synthétisé DIRECTEMENT par le TTS, sans passer par le LLM.
+            # generate_reply(instructions=greeting) laisse le LLM reformuler
+            # librement l'accueil — c'est ce qui permettait à l'agent de
+            # s'inventer une autre identité au premier message malgré le
+            # system prompt.
+            greeting_nom = ctx.proc.userdata.get("candidat_nom") or "Candidat"
             greeting = (
-                "Bonjour, je suis le Professeur Penpen, votre recruteur. "
-                "Merci de me rejoindre pour cet entretien. "
-                "Pour commencer, pouvez-vous vous presenter et me parler "
-                "de votre parcours professionnel ?"
+                f"Bonjour {greeting_nom}, je suis le Professeur Penpen, votre recruteur. "
+                "Je vous remercie d'avoir accepté de participer à cet entretien. "
+                "Bien vouloir vous présenter en quelques mots et me parler "
+                "de votre parcours professionnel, je vous en prie."
             )
-            logger.info("INIT: Envoi de l'accueil vocal...")
-            await session.generate_reply(instructions=greeting)
+            logger.info("INIT: Envoi de l'accueil vocal pour %s...", greeting_nom)
+            session.say(greeting)
             logger.info("INIT: Accueil vocal envoye avec succes")
 
         except Exception:
@@ -426,7 +572,30 @@ async def entrypoint(ctx: JobContext) -> None:
                     )
 
                     # ── Déclenchement de l'évaluation NLP/ML ────────────
-                    if candidat_id and getattr(mem_data, "messages", None):
+                    # Garde anti-double : si /interview/end a déjà déclenché
+                    # l'évaluation (evaluation_status="in_progress") ou si le
+                    # rapport existe déjà (EVALUATED/"done"), on ne relance pas.
+                    evaluation_already_handled = False
+                    if candidat_id:
+                        try:
+                            candidat_doc = await _resolve_candidat_doc(candidat_id)
+                            if candidat_doc is not None:
+                                evaluation_already_handled = (
+                                    candidat_doc.get("decision_status") == "EVALUATED"
+                                    or candidat_doc.get("evaluation_status") in ("in_progress", "done")
+                                )
+                        except Exception as resolve_err:
+                            logger.warning(
+                                "SHUTDOWN: Résolution candidat %s échouée: %s",
+                                candidat_id, str(resolve_err),
+                            )
+
+                    if evaluation_already_handled:
+                        logger.info(
+                            "SHUTDOWN: Évaluation déjà déclenchée pour %s — skip",
+                            candidat_id,
+                        )
+                    elif candidat_id and getattr(mem_data, "messages", None):
                         messages = mem_data.messages
                         transcription_text = "\n".join(
                             f"{m.get('role', '?').upper()}: {m.get('content', '')}"

@@ -6,6 +6,7 @@ const STATUS_BADGE = {
   SOURCED: { label: "Source", class: "bg-blue-50 text-blue-700 border-blue-200" },
   MATCHED: { label: "Matché", class: "bg-cyan-50 text-cyan-700 border-cyan-200" },
   READY_FOR_INTERVIEW: { label: "Prêt pour entretien", class: "bg-amber-50 text-amber-700 border-amber-200" },
+  INTERVIEW_COMPLETED: { label: "Entretien terminé", class: "bg-violet-50 text-violet-700 border-violet-200" },
   REJECTED_LOW_SCORE: { label: "Rejeté", class: "bg-red-50 text-red-700 border-red-200" },
   EVALUATED: { label: "Évalué", class: "bg-emerald-50 text-emerald-700 border-emerald-200" },
 };
@@ -26,12 +27,73 @@ function getDecisionBadge(scores) {
   return { label: "Rejeté", class: "bg-red-50 text-red-700 border-red-200" };
 }
 
+// Un entretien est "terminé" dès qu'il est clôturé (en attente d'évaluation)
+// ou évalué. Dans les deux cas, le bouton Visio disparaît.
+function isInterviewOver(candidate) {
+  return (
+    candidate.decision_status === "INTERVIEW_COMPLETED" ||
+    candidate.decision_status === "EVALUATED"
+  );
+}
+
+// Le rapport (évaluation LLM) n'est téléchargeable qu'une fois l'évaluation
+// terminée (EVALUATED + scores disponibles).
+function hasEvaluation(candidate) {
+  return candidate.decision_status === "EVALUATED" && !!candidate.evaluation_scores;
+}
+
 export default function CandidatesTable() {
   const [candidates, setCandidates] = useState([]);
   const [filter, setFilter] = useState("all");
 
+  // Chargement initial + polling des statuts.
+  // Le polling permet de voir en temps réel le passage
+  // "Prêt pour entretien" → "Évalué" après qu'un candidat
+  // a raccroché l'entretien et que le système a généré le rapport.
   useEffect(() => {
-  const onCandidateUpdate = (e) => {
+    let cancelled = false;
+
+    const fetchCandidates = async () => {
+      try {
+        const res = await fetch(`${API_BASE}/candidats`);
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled && Array.isArray(data)) {
+          setCandidates((prev) => {
+            if (prev.length === 0) return data;
+            // Fusion : les updates SSE restent prioritaires, mais on réconcilie
+            // avec l'état serveur (statuts EVALUATED, scores, tokens).
+            const map = new Map(prev.map((c) => [c._id || c.email, c]));
+            for (const serverC of data) {
+              const key = serverC._id || serverC.email;
+              const existing = map.get(key);
+              if (!existing) {
+                map.set(key, serverC);
+              } else if (
+                serverC.decision_status === "EVALUATED" ||
+                serverC.decision_status === "INTERVIEW_COMPLETED"
+              ) {
+                map.set(key, { ...existing, ...serverC });
+              }
+            }
+            return Array.from(map.values());
+          });
+        }
+      } catch {
+        // Silencieux : le polling retentera
+      }
+    };
+
+    fetchCandidates();
+    const interval = setInterval(fetchCandidates, 5000);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onCandidateUpdate = (e) => {
       setCandidates((prev) => {
         const updated = e.detail;
         // Clé primaire : candidat_id. Fallback sur email (pour les events sourcing).
@@ -90,6 +152,7 @@ export default function CandidatesTable() {
             <option value="SOURCED">Source</option>
             <option value="MATCHED">Matché</option>
             <option value="READY_FOR_INTERVIEW">Prêt entretien</option>
+            <option value="INTERVIEW_COMPLETED">Entretien terminé</option>
             <option value="REJECTED_LOW_SCORE">Rejeté</option>
             <option value="EVALUATED">Évalué</option>
           </select>
@@ -139,6 +202,7 @@ export default function CandidatesTable() {
                   class: "bg-gray-50 text-gray-600 border-gray-200",
                 };
                 const scorePct = (candidate.matching_score * 100).toFixed(1);
+                const reportReady = hasEvaluation(candidate);
 
                 return (
                   <tr
@@ -187,12 +251,18 @@ export default function CandidatesTable() {
                           onClick={() =>
                             handleDownloadReport(candidate._id || candidate.email)
                           }
-                          className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold bg-gray-100 hover:bg-gray-200 text-gray-700 transition-colors"
+                          disabled={!reportReady}
+                          className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                            reportReady
+                              ? "bg-gray-100 hover:bg-gray-200 text-gray-700"
+                              : "bg-gray-50 text-gray-300 cursor-not-allowed"
+                          }`}
+                          title={reportReady ? "Télécharger le rapport d'évaluation LLM" : "Rapport disponible après l'évaluation"}
                         >
                           <i className="fas fa-download" />
                           Rapport
                         </button>
-                        {candidate.interview_token && (
+                        {candidate.interview_token && !isInterviewOver(candidate) && (
                           <button
                             onClick={() =>
                               handleOpenVideoRoom(

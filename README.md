@@ -2,15 +2,17 @@
 
 ## Résumé
 
-Agent de recrutement IA **100% asynchrone** avec pipeline vocal LiveKit (STT → LLM → TTS), **injection contextuelle dynamique** (MongoDB + ChromaDB → LLM), évaluation automatique des entretiens, **Pipeline 1 de Sourcing & Matching Sémantique** (parsing NLP + embeddings ChromaDB), et **Orchestration multi-agents LangGraph** (sourcing → matching → LiveKit → évaluation ML).
+Agent de recrutement IA **100% asynchrone** avec pipeline vocal LiveKit (STT → LLM → TTS), **injection contextuelle dynamique** (MongoDB + ChromaDB → LLM), évaluation automatique des entretiens par **RAG Few-Shot** (base de benchmarks ChromaDB + LLM), **Pipeline 1 de Sourcing & Matching Sémantique** (parsing NLP + embeddings ChromaDB), et **Orchestration multi-agents LangGraph** (sourcing → matching → LiveKit → évaluation RAG Few-Shot).
+
+Le pipeline **reste actif tant que tous les candidats shortlistés n'ont pas terminé leur entretien avec l'agent recruteur et n'ont pas été évalués** : dès qu'un candidat raccroche, son statut passe de `READY_FOR_INTERVIEW` à `INTERVIEW_COMPLETED`, puis à `EVALUATED` lorsque le rapport est généré et téléchargeable via le bouton "Rapport" de la shortlist.
 
 L'architecture repose sur des micro-services Docker interconnectés :
-- **Worker LiveKit** : agent vocal menant l'entretien avec accueil personnalisé et contexte candidat enrichi
-- **MongoDB** : stockage persistant (candidats, évaluations, shortlists)
+- **Worker LiveKit** : agent vocal (Professeur Penpen) qui ouvre la conversation en saluant le candidat, puise la fiche de poste depuis MongoDB et évalue le candidat dessus
+- **MongoDB** : stockage persistant (candidats, évaluations, shortlists, fiches de poste)
 - **Redis** : mémoire texte d'entretien + état de session (reprise après coupure)
 - **ChromaDB** : base vectorielle pour le matching sémantique CV ↔ JD + score cosinus par candidat
 - **API FastAPI** (port 8000) : consultation + pipeline sourcing/matching
-- **Orchestrator API** (port 8081) : pipeline LangGraph, SSE streaming, interruption, rapports RH
+- **Orchestrator API** (port 8081) : pipeline LangGraph, SSE streaming, interruption, rapports RH, liste candidats
 - **Token Server** (port 8001) : jetons LiveKit + interface web candidat
 - **Sentence-Transformers** : modèle `all-MiniLM-L6-v2` pour les embeddings (CPU-only)
 - **Frontend React** (port 5173) : interface utilisateur moderne avec Vite, Tailwind CSS, police Lato et FontAwesome
@@ -86,55 +88,76 @@ Si Gemini échoue après 3 tentatives, le système passe automatiquement aux fal
 
 ---
 
-## Dataset d'évaluation NLP/ML
+## Évaluation des entretiens — RAG Few-Shot (v2.0.0)
 
-Le projet intègre un **dataset synthétique** de **~10 000 paires (question métier, réponse candidat)** destiné à l'évaluation et à l'entraînement du module d'évaluation NLP/ML (`app/evaluation/nlp_evaluator.py`).
+Le système **n'entraîne aucun modèle de Machine Learning**. L'évaluation repose sur un **RAG Few-Shot** : une base de connaissances de scénarios d'entretien étalonnés (`data/benchmarks/eval_benchmarks.json`) est indexée dans ChromaDB et sert de référence d'étalonnage au LLM.
 
-### Constitution du dataset
+### Principe
 
-| Propriété | Valeur |
-|---|---|
-| **Volume** | ~10 000 échantillons |
-| **Domaines couverts** | 7 à 11 secteurs professionnels (Data Science, Développement logiciel, Marketing digital, Finance, Ressources Humaines, Gestion de projet, Cybersécurité, etc.) |
-| **Palier de qualité** | 4 niveaux : **Excellent** (~30%), **Moyen** (~30%), **Mauvais** (~20%), **Hors-sujet** (~20%) |
-| **Génération** | 100% synthétique via LLM, avec des règles de génération structurées par domaine et par palier de qualité |
-| **Contenu** | Question technique ou comportementale propre à un métier + réponse synthétique du candidat reflétant le palier de qualité cible |
+Pour chaque échange Question/Réponse d'un entretien, l'agent d'évaluation :
+1. cherche les **k scénarios étalonnés les plus similaires** dans ChromaDB (collection `eval_benchmarks`) ;
+2. si la similarité dépasse un **seuil configurable** (défaut `0.80`), injecte ces cas dans le prompt du LLM comme **exemples Few-Shot** (RAG) ;
+3. si aucun cas n'est assez pertinent, **n'injecte aucun contexte** — le LLM évalue alors à partir de ses connaissances générales (le système ne bloque jamais) ;
+4. le LLM attribue les **6 scores** (pertinence, clarté, cohérence, maîtrise technique, soft skills, argumentation) + une **justification détaillée** ;
+5. toutes les évaluations individuelles sont ensuite **agrégées** en une évaluation globale du candidat.
 
-### Structure d'un échantillon
+### Structure d'un scénario étalonné
 
-Chaque paire du dataset est composée des champs suivants :
+Chaque cas du fichier `data/benchmarks/eval_benchmarks.json` :
 
 | Champ | Description | Exemple |
 |---|---|---|
-| `domaine` | Secteur professionnel | `Data Science` |
-| `poste` | Intitulé du poste concerné | `Data Analyst Junior` |
-| `question` | Question posée par l'agent recruteur | « Comment gérer un jeu de données avec des valeurs manquantes ? » |
-| `reponse` | Réponse synthétique du candidat | Texte de 3 à 8 phrases selon le palier |
-| `palier_qualite` | `excellent`, `moyen`, `mauvais` ou `hors-sujet` | `excellent` |
-| `metriques` | Scores de référence (pertinence, clarté, cohérence) | `[9.2, 8.5, 9.0]` |
+| `id` | Identifiant unique | `scenario_4374` |
+| `domaine` | Secteur professionnel | `Gestion de projet` |
+| `question` | Question du recruteur | « Quel est le rôle du Scrum Master ? » |
+| `reponse_candidat` | Réponse du candidat | Texte de référence |
+| `scores` | Scores d'évaluation (pertinence, clarté, cohérence, maîtrise technique, soft skills, capacité d'argumentation) | `{ "pertinence": 6.8, ... }` |
+| `justification` | Justification des scores | Texte explicatif |
 
-### Méthodologie de validation
+### Pipeline d'indexation
 
-Le dataset étant **100% synthétique**, une procédure de validation experte a été mise en place pour garantir la crédibilité académique :
+| Étape | Détail |
+|---|---|
+| 1. Construction du document | `Recruteur : <Question>\nCandidat : <Réponse>` — la question et la réponse sont concaténées |
+| 2. Métadonnées | Les 6 scores + la justification sont stockés dans les **métadonnées** du document ChromaDB |
+| 3. Embedding | Vectorisation **uniquement du contenu textuel** (question + réponse) via `all-MiniLM-L6-v2`, vecteurs normalisés |
+| 4. Stockage | Collection ChromaDB **`eval_benchmarks`** |
+| 5. Versionnage | Un hash SHA-256 du fichier source est stocké dans les métadonnées de la collection : si le fichier change, la collection est purgée et ré-indexée automatiquement |
 
-1. **Échantillonnage stratifié** — 380 lignes extraites proportionnellement par domaine et par palier de qualité (taille calculée pour une marge d'erreur de ±5% avec un niveau de confiance de 95% sur une population de 10 000).
+### Recherche sémantique et seuil
 
-2. **Grille de validation fermée** — Chaque ligne de l'échantillon est soumise à un expert RH via un classeur Excel structuré (3 onglets : instructions, grille de validation, résumé de l'échantillon). L'expert évalue deux critères binaires par ligne :
-   - *La question est-elle pertinente pour le métier ?* (Oui / Non / Discutable)
-   - *Le score reflète-t-il la qualité réelle de la réponse ?* (Oui / Non / Partiellement)
+| Paramètre | Variable d'environnement | Défaut |
+|---|---|---|
+| Nombre de cas (`k`) | `RAG_TOP_K` | `3` |
+| Seuil de similarité | `RAG_SIMILARITY_THRESHOLD` | `0.80` |
 
-3. **Jeu de test sur données réelles (prévu)** — 60 à 100 réponses authentiques collectées auprès de recruteurs/managers seront utilisées comme *gold standard* pour valider la généralisation du modèle entraîné sur données synthétiques.
+- La similarité est une **similarité cosinus** dérivée de la distance L2 de ChromaDB sur des vecteurs normalisés (`similarity = 1 − d²/2`).
+- Seuls les cas avec `similarity ≥ RAG_SIMILARITY_THRESHOLD` sont injectés dans le prompt.
+- Si aucun cas ne dépasse le seuil, le `RagContext` est vide → le LLM évalue seul, sans référence.
 
-4. **Métrique d'accord inter-annotateur** — Si un second expert valide le même échantillon, un *Cohen's Kappa* sera calculé pour mesurer l'accord inter-annotateur et renforcer la robustesse de la validation.
+### Architecture du code
 
-### Utilisation dans le pipeline
+| Fichier | Rôle |
+|---|---|
+| `app/services/eval_rag_service.py` | Chargement/versionnage des benchmarks, indexation ChromaDB, recherche sémantique, seuil, extraction des paires Q/R |
+| `app/agents/evaluation_agent.py` | Prompt Few-Shot, appel LLM, parsing des 6 scores + justifications, agrégation finale, persistance MongoDB |
+| `app/application/evaluation/runner.py` | Délégation « backward-compatible » vers `evaluate_interview()` |
+| `app/orchestration/graph.py` | Nœud `node_evaluation` du graphe |
 
-Le dataset est utilisé pour :
-- **Entraîner** le modèle ML (`app/models/saved_models/evaluator_model.pkl`) à prédire les 6 scores d'évaluation (pertinence, clarté, cohérence, maîtrise technique, soft skills, argumentation) à partir d'une transcription d'entretien.
-- **Valider** la qualité des évaluations produites par le `CustomMLEvaluator` (fallback heuristique) en comparant ses scores aux paliers de référence du dataset.
-- **Calibrer** les seuils de recommandation (À recruter ≥ 7/10, À revoir ≥ 4/10, Rejeté < 4/10) à partir de la distribution des scores observée sur le dataset.
+### Flux complet (transcription → rapport)
 
-> **Note méthodologique :** L'absence initiale de données réelles est compensée par une validation experte sur échantillon stratifié + la collecte prévue d'un jeu de test réel, conformément aux bonnes pratiques des approches *weak supervision* et *self-instruct* en NLP.
+```
+Transcription complète (Redis ou body API)
+  → extract_qa_pairs() : découpe automatiquement en paires Question/Réponse
+  → Pour chaque paire :
+      build_rag_context_for_question() → recherche ChromaDB (k cas, seuil 0.80)
+      → si similarité ≥ seuil : injection des cas Few-Shot dans le prompt LLM
+      → sinon : aucun contexte RAG, LLM évalue sur connaissances générales
+      → LLM → {6 scores, commentaire, forces, faiblesses} (JSON)
+  → compute_averages() : moyennes par critère + moyenne générale
+  → _generate_synthese() : synthèse globale LLM (forces/faiblesses, recommandation)
+  → MongoDB : $push du rapport dans candidats.evaluations + decision_status=EVALUATED
+```
 
 ---
 
@@ -153,7 +176,7 @@ node_prepare_interview   node_reject_candidate
   (LiveKit token)          (REJECTED_LOW_SCORE)
        ↓
 node_evaluation
-  (NLP/ML → 6 scores)
+  (RAG Few-Shot → 6 scores)
        ↓
       END
 ```
@@ -174,7 +197,7 @@ Le `RecruitmentState` (TypedDict) transite à travers tous les nœuds :
 | `livekit_token` | `Optional[str]` | Jeton JWT LiveKit |
 | `interview_token` | `Optional[str]` | Jeton de session (alias) |
 | `transcript` | `Optional[str]` | Transcription de l'entretien |
-| `evaluation_scores` | `Optional[Dict[str, float]]` | 6 scores NLP/ML |
+| `evaluation_scores` | `Optional[Dict[str, float]]` | 6 scores RAG Few-Shot |
 | `decision_status` | `str` | `SOURCED`, `MATCHED`, `READY_FOR_INTERVIEW`, `REJECTED_LOW_SCORE`, `EVALUATED` |
 | `error` | `Optional[str]` | Message d'erreur |
 
@@ -187,7 +210,7 @@ Le `RecruitmentState` (TypedDict) transite à travers tous les nœuds :
 | `should_interview(state)` | synchrone | Routeur : shortlisté → entretien, sinon → rejet |
 | `node_prepare_interview(state)` | `async` | Génère salle LiveKit + jeton JWT → `READY_FOR_INTERVIEW` |
 | `node_reject_candidate(state)` | `async` | Marque `REJECTED_LOW_SCORE` dans MongoDB |
-| `node_evaluation(state)` | `async` | Inférence NLP/ML, persist rapport |
+| `node_evaluation(state)` | `async` | Inférence RAG Few-Shot, persist rapport |
 | `build_recruitment_graph()` | synchrone | Compile et retourne le `CompiledStateGraph` |
 | `get_recruitment_graph()` | synchrone | Singleton thread-safe du graphe compilé |
 
@@ -195,6 +218,36 @@ Le `RecruitmentState` (TypedDict) transite à travers tous les nœuds :
 
 - `matching_score >= 0.60` → shortlisté → `READY_FOR_INTERVIEW`
 - `matching_score < 0.60` → rejeté → `REJECTED_LOW_SCORE`
+
+### Cycle de vie complet des statuts (pipeline actif jusqu'à l'évaluation finale)
+
+Le pipeline **ne s'arrête plus après la shortlist** : il reste actif tant que tous les candidats shortlistés n'ont pas terminé leur entretien avec l'agent recruteur et n'ont pas été évalués.
+
+```
+SOURCED → MATCHED → READY_FOR_INTERVIEW → INTERVIEW_COMPLETED → EVALUATED
+                        ↓                            ↓
+                  (salon LiveKit)          (évaluation RAG Few-Shot)
+                        ↓                            ↓
+                  candidat raccroche     rapport généré + téléchargeable
+```
+
+| État | Signification | Déclencheur |
+|---|---|---|
+| `SOURCED` | CV parsé, stocké MongoDB + ChromaDB | Fin du nœud `node_sourcing` |
+| `MATCHED` | Score de similarité calculé et **persisté en base** (`matching_score`) | Nœud `node_matching` ou Phase 2 du batch SSE |
+| `READY_FOR_INTERVIEW` | Salle LiveKit prête, token généré ("Prêt pour entretien") | Nœud `node_prepare_interview` (score ≥ 0.60) |
+| `INTERVIEW_COMPLETED` | Candidat a raccroché, évaluation déclenchée en arrière-plan | `POST /interview/end` |
+| `EVALUATED` | Évaluation terminée, rapport généré ("Évalué") | `evaluate_interview()` persiste le rapport + `decision_status` |
+| `REJECTED_LOW_SCORE` | Candidat non retenu | Nœud `node_reject_candidate` (score < 0.60) |
+
+**Détails clés :**
+
+- **Statut `EVALUATED`** : `evaluate_interview()` (RAG Few-Shot) persiste le rapport dans `candidats.evaluations` **et** passe `decision_status` à `EVALUATED`, ce qui rend le rapport téléchargeable via le bouton "Rapport" de la shortlist (`GET /reports/download/{candidat_id}`).
+- **Pipeline considéré actif** : `any_pipeline_running()` retourne `true` tant qu'il existe des candidats en `READY_FOR_INTERVIEW` ou `INTERVIEW_COMPLETED`. Le bouton "Pipeline en cours..." du frontend reste donc actif jusqu'à l'évaluation du dernier candidat shortlisté (polling `GET /system/status` toutes les 5 s).
+- **Persistance des scores** : `matching_score` est écrit dans le document candidat par `node_matching` (pipeline mono-CV) et par la Phase 2 du batch SSE. Le `GET /candidats` effectue en plus un **backfill** depuis la collection `shortlists` (`score_cosinus`) pour les anciens candidats afin de ne jamais afficher 0.0 %.
+- **Résolution du candidat** : l'identifiant transporté dans le `room_name` LiveKit (`recrut-{préfixe}-interview`) est un ObjectId tronqué à 12 caractères ; la fonction `resolve_candidat_doc()` (dans `app/agents/evaluation_agent.py`) retrouve le vrai document par préfixe ObjectId, uuid, ou email — utilisée par `POST /interview/end` et le worker pour charger le bon contexte.
+- **Garde anti-double évaluation** : `POST /interview/end` et le worker (`_shutdown_agent`) partagent une même garde basée sur `decision_status == "EVALUATED"` ou `evaluation_status in ("in_progress", "done")`. Le déclencheur écrit `evaluation_status: "in_progress"` avant de lancer la tâche asynchrone ; `evaluate_interview()` le passe à `"done"` une fois le rapport persisté. Ainsi, quel que soit celui des deux chemins qui se déclenche en premier, l'évaluation n'est jamais lancée deux fois.
+- **Transcription rechargée depuis Redis** : le frontend du candidat (`LiveKitRoomWindow.jsx`) ne transporte pas la transcription (le STT tourne côté worker). `POST /interview/end` recharge donc automatiquement la conversation depuis Redis (`interview_memory:v1:{room_name}`) via le `livekit_room` stocké en base, avant de déclencher l'évaluation. Le champ `transcription` du body reste prioritaire s'il est rempli.
 
 ---
 
@@ -273,14 +326,14 @@ client = chromadb.PersistentClient(path="./data/chroma_db")
 | `POST` | `/orchestrator/run-pipeline` | Pipeline complet mono-CV (upload PDF + JD) |
 | `POST` | `/orchestrator/run-stream` | **Flux SSE** : exécute sourcing → matching → LiveKit pour tous les CVs scannés automatiquement |
 | `POST` | `/orchestrator/interrupt` | **Arrêt d'urgence** du pipeline en cours |
-| `POST` | `/orchestrator/evaluate-transcript` | Évalue une transcription d'entretien via NLP/ML |
+| `POST` | `/orchestrator/evaluate-transcript` | Évalue une transcription d'entretien via RAG Few-Shot |
 
 ### Entretien vocal
 
 | Méthode | Endpoint | Description |
 |---|---|---|
 | `GET` | `/interview/validate/{token}` | Valide un token d'entretien et retourne les infos candidat |
-| `POST` | `/interview/end` | Notifie la fin d'un entretien, déclenche l'évaluation ML |
+| `POST` | `/interview/end` | Notifie la fin d'un entretien, déclenche l'évaluation RAG Few-Shot |
 
 ### Rapports RH
 
@@ -310,9 +363,14 @@ data: {"status":"shortlisted","candidat_id":"abc123","matching_score":0.872,"is_
        "room_name":"recrut-abc123-interview","livekit_token":"...","interview_token":"...",
        "decision_status":"READY_FOR_INTERVIEW"}
 
+event: awaiting_interviews
+data: {"status":"awaiting","total_shortlisted":2,"message":"Candidats shortlistés. En attente de leur entretien avec l'agent recruteur."}
+
 event: complete
 data: {"status":"completed"}
 ```
+
+> L'event `awaiting_interviews` est émis **avant** `complete` dès qu'au moins un candidat est shortlisté. Il signale au frontend que le pipeline batch est terminé mais que le **pipeline global reste actif** : les candidats doivent encore passer leur entretien et être évalués.
 
 ### CORS
 
@@ -354,6 +412,7 @@ App.jsx
 | **Bouton Interrupt** | Appelle `POST /orchestrator/interrupt` et émet `pipeline:interrupt` |
 | **Gestion d'erreurs** | Affichage des erreurs réseau/API en rouge |
 | **Déverrouillage auto** | Le bouton se débloque automatiquement via les événements `pipeline:complete` et `pipeline:error` |
+| **Pipeline global actif** | Polling `GET /system/status` toutes les 5 s : le bouton "Pipeline en cours..." reste actif tant que des candidats sont en `READY_FOR_INTERVIEW` / `INTERVIEW_COMPLETED` (entretiens non terminés) |
 
 ### 2. LangGraphVisualizer.jsx — Suivi du Graphe en Temps Réel
 
@@ -362,7 +421,7 @@ App.jsx
 | Fonctionnalité | Détail |
 |---|---|
 | **Connexion SSE** | `POST /orchestrator/run-stream` avec `ReadableStream` |
-| **4 nœuds visuels** | 🔍 Sourcing → 📊 Matching → 🎥 Salon Vidéo → 🧠 Évaluation ML |
+| **4 nœuds visuels** | 🔍 Sourcing → 📊 Matching → 🎥 Salon Vidéo → 🧠 Évaluation RAG |
 | **Code couleur** | Gris (attente), Bleu animé (en cours), Vert (validé), Rouge (rejeté/erreur) |
 | **Terminal de logs** | Zone défilante avec timestamps, types colorés (info, succès, erreur, système) |
 | **Indicateur Live** | Badge vert animé "SSE Connecté" / "Live" |
@@ -389,13 +448,17 @@ const STATUS_CONFIG = {
 | **Nom** | Nom du candidat (depuis MongoDB) |
 | **Email** | Email extrait du CV |
 | **Score** | Badge vert (≥60%) ou rouge (<60%) avec indicateur de tendance |
-| **Statut** | Badge pastel : Source, Matché, Prêt entretien, Rejeté, Évalué |
-| **Recommandation ML** | Calculée depuis la moyenne des 6 scores : À recruter (≥7), À revoir (≥4), Rejeté |
+| **Statut** | Badge pastel : Source, Matché, Prêt entretien, **Entretien terminé**, Rejeté, Évalué |
+| **Recommandation IA** | Calculée depuis la moyenne des 6 scores : À recruter (≥7), À revoir (≥4), Rejeté |
 | **Actions** | Bouton "📄 Rapport" (`/reports/download/{id}`), Bouton "🎥 Visio" (ouvre `/room?token=...&candidat_id=...`) |
 
 **Filtres disponibles :** Tous, Source, Matché, Prêt entretien, Rejeté, Évalué
 
-**Mise à jour temps réel :** Écoute les événements `candidate:update` émis par le pipeline.
+**Mise à jour temps réel :** Double mécanisme —
+1. **Polling** `GET /candidats` toutes les 5 s : charge la shortlist depuis MongoDB au montage du composant (après un refresh de page) et réconcilie les statuts (`READY_FOR_INTERVIEW` → `INTERVIEW_COMPLETED` → `EVALUATED`), les scores et les tokens.
+2. **Écoute des événements** `candidate:update` émis par le pipeline SSE pour les mises à jour instantanées.
+
+**Badge "Entretien terminé"** (`INTERVIEW_COMPLETED`) : s'affiche en violet dès que le candidat a raccroché et que son évaluation est en cours de traitement.
 
 ### 4. LiveKitRoomWindow.jsx — Salon d'Entretien (popup)
 
@@ -642,16 +705,25 @@ Le `Dockerfile` a été optimisé pour :
 ### Entretien vocal (Worker LiveKit)
 
 ```
-Candidat rejoint la room
+Candidat rejoint la room (recrut-{préfixe}-interview)
+  → resolve_candidat_doc() : retrouve le vrai document MongoDB
+    (ObjectId tronqué du room_name → uuid → email)
+  → Charge la fiche de poste depuis MongoDB (la plus récente,
+    sinon fallback data/job_description.txt)
   → build_candidate_context() : MongoDB (nom, compétences) + ChromaDB (score cosinus)
-  → RecruteurAgent (prompt fusionné 4 couches)
+  → RecruteurAgent (prompt fusionné 4 couches : persona +
+    CV + Fiche de poste + contexte dynamique candidat + historique Redis)
+  → Accueil vocal personnalisé : "Bonjour {Nom}, je suis le
+    Professeur Penpen, votre recruteur..." — l'agent salue le
+    candidat avant de poser ses questions
   → Candidat (voix) → Deepgram STT → LLM → ElevenLabs TTS → Candidat (audio)
                            ↓                        ↓
-                      Redis (mémoire)        Évaluation NLP/ML
+                      Redis (mémoire)        Évaluation RAG Few-Shot
                                               (6 scores + forces/faiblesses)
                                                ↓
                                         MongoDB.candidats
                                      ($push evaluation complète)
+                                     (decision_status → EVALUATED)
 ```
 
 ### Pipeline Orchestré (LangGraph)

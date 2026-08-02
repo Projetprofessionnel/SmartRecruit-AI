@@ -10,7 +10,7 @@ from typing import Optional
 from bson import ObjectId
 
 from app.application.sourcing_matching.types import MatchedCandidateResult
-from app.agents.matching_agent import match_job_description, upsert_cv_embedding
+from app.agents.matching_agent import build_matching_profile, match_job_description, upsert_cv_embedding
 from app.agents.sourcing_agent import extract_structured_cv_from_text
 from app.config.database import get_database
 
@@ -119,14 +119,36 @@ async def run_sourcing_and_semantic_matching_pipeline(
         logger.error("MongoDB candidate upsert failed: %s", str(e))
         raise
 
-    # 2) Upsert embedding CV dans ChromaDB (clé = candidat_uuid)
+    # 2) Construire le matching_text (profil optimisé) et upsert dans ChromaDB
+    # Note: les expériences du StructuredCV sont en list[str], on les convertit
+    # au format dict attendu par build_matching_profile
+    structured_experiences: list[str] = getattr(structured, "experiences", [])
+    exp_list: list[dict[str, str]] = []
+    for exp in structured_experiences:
+        if isinstance(exp, str):
+            exp_list.append({"poste": exp, "description": "", "entreprise": ""})
+        elif isinstance(exp, dict):
+            exp_list.append(exp)
+
+    candidat_data_for_profile = {
+        "profil": structured.profil or "",
+        "competences": competences or [],
+        "experiences": exp_list,
+        "diplomes": structured.diplomes or [],
+        "certifications": structured.certifications or [],
+    }
+
+    matching_text = build_matching_profile(candidat_data_for_profile)
+
     try:
         _ = await upsert_cv_embedding(
             cv_text=cv_text,
+            matching_text=matching_text,
             nom=nom,
             email=email,
             cv_url=candidate_cv_url,
             candidat_id=candidat_uuid,
+            competences=competences,
             client=None,
         )
     except Exception as e:
