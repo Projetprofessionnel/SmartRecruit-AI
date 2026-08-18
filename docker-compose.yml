@@ -4,7 +4,10 @@
 services:
   # L'agent vocal LiveKit
   app:
-    build: .
+    build:
+      context: .
+      args:
+        HF_TOKEN: ${HF_TOKEN:-}
     container_name: smartrecrut-ai
     volumes:
       - .:/app
@@ -25,7 +28,10 @@ services:
 
   # Serveur pour les jetons LiveKit et l'interface Web du candidat
   token-server:
-    build: .
+    build:
+      context: .
+      args:
+        HF_TOKEN: ${HF_TOKEN:-}
     container_name: smartrecrut-ai-token-server
     volumes:
       - .:/app
@@ -39,7 +45,10 @@ services:
 
   # API de consultation pour les RH (données MongoDB)
   api:
-    build: .
+    build:
+      context: .
+      args:
+        HF_TOKEN: ${HF_TOKEN:-}
     container_name: smartrecrut-ai-api
     volumes:
       - .:/app
@@ -55,7 +64,10 @@ services:
 
   # API Orchestrator (pipeline LangGraph, statut système, tokens LiveKit)
   orchestrator-api:
-    build: .
+    build:
+      context: .
+      args:
+        HF_TOKEN: ${HF_TOKEN:-}
     container_name: smartrecrut-ai-orchestrator
     volumes:
       - .:/app

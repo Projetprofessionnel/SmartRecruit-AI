@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Optional
+from typing import Optional, cast
 
 from google import genai  # type: ignore[import]
+from google.genai import client as genai_client  # type: ignore[import]
 from google.genai import types  # type: ignore[import]
 
 logger = logging.getLogger("smartrecrut-ai-agent")
@@ -35,10 +36,10 @@ GEMINI_EVAL_TEMPERATURE = float(os.getenv("GEMINI_EVAL_TEMPERATURE", "0.2"))
 # Singleton du client async Gemini
 # ---------------------------------------------------------------------------
 
-_ASYNC_CLIENT: Optional[genai.AsyncClient] = None
+_ASYNC_CLIENT: Optional[genai_client.AsyncClient] = None
 
 
-def _get_async_client() -> genai.AsyncClient:
+def _get_async_client() -> genai_client.AsyncClient:
     global _ASYNC_CLIENT
     if _ASYNC_CLIENT is None:
         api_key = os.getenv("GOOGLE_API_KEY")
@@ -47,7 +48,14 @@ def _get_async_client() -> genai.AsyncClient:
                 "GOOGLE_API_KEY non définie — Gemini est indisponible "
                 "pour l'évaluation RAG Few-Shot."
             )
-        _ASYNC_CLIENT = genai.AsyncClient(api_key=api_key)
+        # NB: `genai.AsyncClient` n'existe PAS au niveau du package racine
+        # (erreur "module 'google.genai' has no attribute 'AsyncClient'").
+        # Le SDK google-genai expose le client asynchrone via `Client.aio`:
+        #   genai.Client(api_key=...).aio
+        _ASYNC_CLIENT = cast(
+            genai_client.AsyncClient,
+            genai.Client(api_key=api_key).aio,
+        )
         logger.info(
             "Client Gemini async initialisé pour l'évaluation (modèle=%s).",
             GEMINI_EVAL_MODEL,

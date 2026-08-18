@@ -11,20 +11,22 @@ const STATUS_BADGE = {
   EVALUATED: { label: "Évalué", class: "bg-emerald-50 text-emerald-700 border-emerald-200" },
 };
 
-function getDecisionBadge(scores) {
-  if (!scores) return { label: "En attente", class: "bg-gray-50 text-gray-500 border-gray-200" };
-  const avg =
-    (scores.score_pertinence +
-      scores.score_clarte +
-      scores.score_coherence +
-      scores.score_maitrise_technique +
-      scores.score_soft_skills +
-      scores.score_argumentation) / 6;
-  if (avg >= 7)
+// La recommandation affichée est celle produite par le LLM de synthèse
+// (normalisée côté backend : "A recruter" | "Revoir" | "Rejeter").
+// Le frontend ne recalcule plus la décision depuis les scores : il affiche
+// la décision réelle du système, stockée dans evaluation.decision / candidate.decision.
+function getDecisionBadge(candidate) {
+  const decision = (candidate.decision || "").trim();
+
+  if (/recruter/i.test(decision))
     return { label: "À recruter", class: "bg-emerald-50 text-emerald-700 border-emerald-200" };
-  if (avg >= 4)
+  if (/revoir/i.test(decision))
     return { label: "À revoir", class: "bg-amber-50 text-amber-700 border-amber-200" };
-  return { label: "Rejeté", class: "bg-red-50 text-red-700 border-red-200" };
+  if (/rejet|reject/i.test(decision))
+    return { label: "Rejeté", class: "bg-red-50 text-red-700 border-red-200" };
+
+  // Décision absente ou pas encore évalué
+  return { label: "En attente", class: "bg-gray-50 text-gray-500 border-gray-200" };
 }
 
 // Un entretien est "terminé" dès qu'il est clôturé (en attente d'évaluation)
@@ -196,7 +198,7 @@ export default function CandidatesTable() {
             </thead>
             <tbody>
               {filteredCandidates.map((candidate) => {
-                const decisionBadge = getDecisionBadge(candidate.evaluation_scores);
+                const decisionBadge = getDecisionBadge(candidate);
                 const statutBadge = STATUS_BADGE[candidate.decision_status] || {
                   label: candidate.decision_status,
                   class: "bg-gray-50 text-gray-600 border-gray-200",

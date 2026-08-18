@@ -58,6 +58,14 @@ TOP_K = int(os.getenv("RAG_TOP_K", "3"))
 # sur connaissances générales). Env: RAG_SIMILARITY_THRESHOLD
 RAG_SIMILARITY_THRESHOLD = float(os.getenv("RAG_SIMILARITY_THRESHOLD", "0.80"))
 
+# Nombre maximum de documents par appel collection.add().
+# IMPORTANT (découvert en test) : ChromaDB Cloud (trychroma.com) limite chaque
+# requête add()/upsert() à 300 enregistrements — une insertion de 380 documents
+# en un seul appel échoue avec HTTP 422 "Quota exceeded: current usage of 380
+# exceeds limit of 300". On insère donc par lots de 250 pour rester sous la
+# limite tout en limitant le nombre de requêtes. Env: CHROMA_BATCH_SIZE
+CHROMA_BATCH_SIZE = int(os.getenv("CHROMA_BATCH_SIZE", "250"))
+
 _BENCHMARK_HASH_META_KEY = "benchmark_source_hash"
 
 # Ordre canonique des 6 critères d'évaluation
@@ -401,9 +409,22 @@ def index_benchmarks_in_chromadb(
             )
             continue
 
-        # Le texte à vectoriser combine question + réponse (meilleure sémantique)
-        combined_text = f"{question}\n{reference_answer}"
-        embedding = _build_embedding(combined_text)
+        # Le texte à vectoriser combine question + réponse (meilleure sémantique).
+        # Format conforme à la connaissance de référence :
+        #   "Recruteur : <question>\nCandidat :\n<réponse>"
+        combined_text = f"Recruteur : {question}\nCandidat :\n{reference_answer}"
+
+        # Robustesse (§8 audit) : un échec d'embedding sur un scénario ne doit
+        # PAS bloquer l'indexation des autres documents. On loggue et on skip.
+        try:
+            embedding = _build_embedding(combined_text)
+        except Exception as embed_err:
+            logger.error(
+                "Benchmark %s ignoré : échec génération embedding (%s).",
+                bench_id,
+                str(embed_err)[:200],
+            )
+            continue
 
         ids.append(bench_id)
         all_embeddings.append(embedding.tolist())
@@ -419,18 +440,45 @@ def index_benchmarks_in_chromadb(
         logger.warning("Aucun benchmark valide à indexer dans '%s'.", BENCHMARK_COLLECTION_NAME)
         return 0
 
+    # ── Insertion par lots ─────────────────────────────────────────
+    # ChromaDB Cloud (trychroma.com) limite chaque requête add()/upsert() à
+    # 300 enregistrements (HTTP 422 "Quota exceeded"). Pour 380 scénarios,
+    # une insertion unique échoue et la collection reste vide. On découpe
+    # donc en lots de CHROMA_BATCH_SIZE (défaut 250) par appel add().
+    batch_start: int = 0
+    batch_size: int = max(1, CHROMA_BATCH_SIZE)
+    total_inserted: int = 0
     try:
         # Les erreurs de typage ci-dessous sont des frictions connues avec
         # les stubs ChromaDB — identiques à matching_agent.py. OK à l'exécution.
-        collection.add(
-            ids=ids,
-            embeddings=all_embeddings,  # type: ignore[arg-type]
-            metadatas=all_metadatas,  # type: ignore[arg-type]
-            documents=documents,
-        )
+        for batch_start in range(0, len(ids), batch_size):
+            batch_end = batch_start + batch_size
+            collection.add(
+                ids=ids[batch_start:batch_end],
+                embeddings=all_embeddings[batch_start:batch_end],  # type: ignore[arg-type]
+                metadatas=all_metadatas[batch_start:batch_end],  # type: ignore[arg-type]
+                documents=documents[batch_start:batch_end],
+            )
+            total_inserted += batch_end - batch_start
+            logger.info(
+                "Lot %d/%d inséré : %d documents",
+                batch_start // batch_size + 1,
+                (len(ids) + batch_size - 1) // batch_size,
+                batch_end - batch_start,
+            )
     except Exception as e:
-        logger.error("Échec de l'indexation ChromaDB des benchmarks : %s", str(e))
-        return 0
+        total_batches = (len(ids) + batch_size - 1) // batch_size
+        current_batch = batch_start // batch_size + 1
+        logger.error(
+            "Échec de l'indexation ChromaDB des benchmarks (lot %d/%d, "
+            "insertion partielle=%d/%d) : %s",
+            current_batch,
+            total_batches,
+            total_inserted,
+            len(ids),
+            str(e),
+        )
+        return total_inserted
 
     # Enregistre le hash source pour les prochaines exécutions
     try:
@@ -490,12 +538,13 @@ def search_similar_cases(
             )
             return []
 
-        # Même format textuel que l'indexation ("question\nréponse") : la
-        # similarité est alors directement comparable à l'index.
+        # Même format textuel que l'indexation
+        # ("Recruteur : <question>\nCandidat :\n<réponse>") : la similarité
+        # est alors directement comparable à l'index.
         if answer and answer.strip():
-            query_text = f"{question}\n{answer}"
+            query_text = f"Recruteur : {question}\nCandidat :\n{answer}"
         else:
-            query_text = question
+            query_text = f"Recruteur : {question}"
         query_embedding = _build_embedding(query_text)
 
         res = collection.query(
@@ -516,10 +565,14 @@ def search_similar_cases(
             dist = raw_distances[i] if i < len(raw_distances) else 0.0
 
             # La référence est stockée dans les métadonnées (prioritaire),
-            # avec fallback sur le document "question\nreference_answer".
+            # avec fallback sur le document. Format du document :
+            #   "Recruteur : <question>\nCandidat :\n<réponse>"
             reference_answer = _safe_str(md.get("reference_answer"))
-            if not reference_answer and doc_text and "\n" in doc_text:
-                reference_answer = doc_text.split("\n", 1)[1].strip()
+            if not reference_answer and doc_text:
+                if "Candidat :" in doc_text:
+                    reference_answer = doc_text.split("Candidat :", 1)[1].strip()
+                elif "\n" in doc_text:
+                    reference_answer = doc_text.split("\n", 1)[1].strip()
 
             case = BenchmarkCase(
                 id=bench_id,

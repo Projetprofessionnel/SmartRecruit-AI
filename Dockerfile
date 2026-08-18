@@ -19,6 +19,10 @@ RUN apt-get update -o Acquire::ForceIPv4=true && \
     && rm -rf /var/lib/apt/lists/*
 
 # On copie d'abord requirements pour profiter du cache Docker si le fichier ne change pas
+# HF_TOKEN pour télécharger les modèles sans rate-limit pendant le build
+ARG HF_TOKEN
+ENV HF_TOKEN=${HF_TOKEN}
+
 COPY requirements.txt ./
 
 # Séparation des installations pour résilience réseau :
@@ -31,6 +35,7 @@ RUN pip install --upgrade pip && \
     pip install --no-cache-dir \
         livekit-agents>=1.5.7 \
         livekit-plugins-deepgram>=1.5.7 \
+        livekit-plugins-groq>=1.5.7 \
         livekit-plugins-openai>=1.5.7 \
         livekit-plugins-cartesia>=1.5.7 \
         livekit-plugins-elevenlabs>=1.5.7 \

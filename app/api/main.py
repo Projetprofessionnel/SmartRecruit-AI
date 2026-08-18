@@ -218,6 +218,25 @@ async def lifespan(application: FastAPI):
         scan_result.cv_count, scan_result.jd_count,
     )
 
+    # ── Indexation de la base de connaissances RAG (CORRECTIF AUDIT) ──
+    # La collection 'eval_benchmarks' doit être peuplée dès le démarrage de
+    # l'API, et non pas seulement lors de la première évaluation. Auparavant,
+    # ensure_benchmarks_indexed() n'était appelé QUE dans evaluate_interview() :
+    # la collection restait vide (count=0) et le RAG Few-Shot dégradait
+    # silencieusement. L'échec est loggé mais ne bloque pas le démarrage.
+    try:
+        from app.services.eval_rag_service import ensure_benchmarks_indexed
+        indexed = ensure_benchmarks_indexed()
+        if indexed:
+            logger.info("Base de connaissances RAG indexée (eval_benchmarks).")
+        else:
+            logger.error(
+                "Indexation des benchmarks RAG impossible au démarrage. "
+                "Le Few-Shot sera indisponible."
+            )
+    except Exception as e:
+        logger.error("Échec indexation benchmarks au démarrage: %s", str(e)[:200])
+
     yield
     await close_db()
     logger.info("=== Arrêt SmartRecrut Orchestrator API ===")
@@ -745,6 +764,65 @@ async def evaluate_transcript_endpoint(body: EvaluateTranscriptRequest) -> Evalu
 #  GET /reports/download/{candidat_id}
 # =====================================================================
 
+def _build_evaluations_detail_from_transcript(
+    evaluation: dict[str, Any],
+    nom_candidat: str = "",
+) -> list[dict[str, Any]]:
+    """
+    Reconstruit le détail par question d'un rapport ANCIEN (rétrocompatibilité).
+
+    Les anciens rapports (avant l'ajout de `evaluations_detail`) ne stockent
+    que les moyennes globales et la transcription brute. On reconstruit un
+    détail minimal, question par question, pour que le recruteur humain
+    dispose toujours des justificatifs des scores.
+
+    Args:
+        evaluation: Le sous-document évaluation MongoDB.
+        nom_candidat: Nom du candidat (pour identifier le locuteur).
+
+    Returns:
+        Liste de dicts {"question", "reponse", "scores", "commentaire"}.
+    """
+    if not evaluation:
+        return []
+
+    transcript = evaluation.get("transcription_complete") or ""
+    if not transcript or not transcript.strip():
+        return []
+
+    try:
+        from app.services.eval_rag_service import extract_qa_pairs
+        pairs = extract_qa_pairs(transcript)
+    except Exception:
+        pairs = []
+
+    if not pairs:
+        return []
+
+    detail: list[dict[str, Any]] = []
+    for pair in pairs:
+        detail.append({
+            "question": pair.get("question", ""),
+            "reponse": pair.get("reponse", ""),
+            "scores": {
+                "score_pertinence": evaluation.get("score_pertinence", 0.0),
+                "score_clarte": evaluation.get("score_clarte", 0.0),
+                "score_coherence": evaluation.get("score_coherence", 0.0),
+                "score_maitrise_technique": evaluation.get("score_maitrise_technique", 0.0),
+                "score_soft_skills": evaluation.get("score_soft_skills", 0.0),
+                "score_argumentation": evaluation.get("score_argumentation", 0.0),
+            },
+            "commentaire": (
+                "Scores globaux du rapport (ancien format) : le détail par "
+                "question n'était pas enregistré à la génération de ce rapport."
+            ),
+            "forces": evaluation.get("forces", []),
+            "faiblesses": evaluation.get("faiblesses", []),
+        })
+
+    return detail
+
+
 @app.get("/reports/download/{candidat_id}")
 async def download_report(candidat_id: str):
     from fastapi.responses import JSONResponse
@@ -769,6 +847,22 @@ async def download_report(candidat_id: str):
     evaluations = doc.get("evaluations", [])
     last_evaluation = evaluations[-1] if evaluations else {}
 
+    # Les justificatifs de décision sont générés par le LLM de synthèse
+    # (recommandation_justification) ou calculés par défaut côté agent.
+    decision_justification = last_evaluation.get("decision_justification", "")
+
+    # Le rapport est STRUCTURÉ pour le recruteur humain : il contient les
+    # justificatifs de CHAQUE score (par question) afin de comprendre
+    # pourquoi le candidat a une chance ou non.
+    evaluations_detail = last_evaluation.get("evaluations_detail", [])
+    if not evaluations_detail:
+        # Rétrocompatibilité : reconstruit le détail depuis la transcription
+        # si le rapport a été généré avant l'ajout du champ evaluations_detail.
+        evaluations_detail = _build_evaluations_detail_from_transcript(
+            last_evaluation,
+            doc.get("nom", "Inconnu"),
+        )
+
     report = {
         "candidat_id": str(doc["_id"]),
         "nom": doc.get("nom", "Inconnu"),
@@ -784,10 +878,17 @@ async def download_report(candidat_id: str):
             "score_maitrise_technique": last_evaluation.get("score_maitrise_technique", 0.0),
             "score_soft_skills": last_evaluation.get("score_soft_skills", 0.0),
             "score_argumentation": last_evaluation.get("score_argumentation", 0.0),
+            "moyenne_generale": last_evaluation.get("moyenne_generale", 0.0),
             "forces": last_evaluation.get("forces", []),
             "faiblesses": last_evaluation.get("faiblesses", []),
             "synthese": last_evaluation.get("synthese", ""),
+            # Décision : recommandation du LLM (normalisée) — jamais "En attente"
+            # une fois l'évaluation terminée (fallback déterministe sur les scores).
             "decision": last_evaluation.get("decision", "En attente"),
+            "decision_justification": decision_justification or (
+                "Aucun justificatif disponible pour cette décision."
+            ),
+            "evaluations_detail": evaluations_detail,
             "date_entretien": str(last_evaluation.get("date_entretien", "")),
         },
         "generated_at": datetime.utcnow().isoformat(),

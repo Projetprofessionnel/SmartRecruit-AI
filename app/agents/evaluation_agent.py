@@ -169,6 +169,62 @@ class QuestionEvaluation:
         return sum(scores) / len(scores)
 
 
+def _compute_recommandation_fallback(moyenne_generale: float) -> str:
+    """
+    Recommandation déterministe basée sur la moyenne générale.
+
+    Utilisée lorsque la recommandation du LLM est absente, illisible ou en
+    échec : le rapport doit TOUJOURS contenir une décision exploitable par
+    le recruteur humain (jamais bloqué sur "En attente" après une évaluation).
+
+    Barème (aligné sur le frontend historique) :
+      - >= 7.0  → "A recruter"
+      - >= 4.0  → "Revoir"
+      - <  4.0  → "Rejeter"
+    """
+    if moyenne_generale >= 7.0:
+        return "A recruter"
+    if moyenne_generale >= 4.0:
+        return "Revoir"
+    return "Rejeter"
+
+
+def _normalize_recommandation(recommandation: str, moyenne_generale: float) -> str:
+    """
+    Normalise la recommandation brute du LLM vers l'une des 3 valeurs métier.
+
+    Accepte les variantes françaises/typos courantes produites par le LLM
+    ("À recruter", "A recruter", "Recruter", "Revoir", "A revoir",
+    "Rejeter", "Rejeté", "Ne pas recruter", ...). Si aucune correspondance,
+    retombe sur le barème déterministe basé sur la moyenne générale.
+    """
+    if not recommandation or not recommandation.strip():
+        return _compute_recommandation_fallback(moyenne_generale)
+
+    norm = recommandation.strip().lower()
+    norm = norm.replace("à", "a").replace("é", "e").replace("è", "e")
+
+    if any(token in norm for token in ("recruter", "recrute", "recruiter", "embaucher")):
+        # Exclut les formulations négatives (ne pas recruter, pas recruter)
+        negations = ("ne pas recruter", "pas recruter", "ne pas embaucher", "pas embaucher")
+        if any(negation in norm for negation in negations):
+            return "Rejeter"
+        return "A recruter"
+
+    if any(token in norm for token in ("revoir", "a revoir", "a re examiner", "re-examiner", "reexaminer")):
+        return "Revoir"
+
+    if any(token in norm for token in ("rejet", "rejeter", "rejeté", "rejecte", "ecarter", "écarter", "refuser", "refuse")):
+        return "Rejeter"
+
+    # Aucune correspondance → barème déterministe
+    logger.warning(
+        "Recommandation LLM non reconnue (%r) — repli sur le barème déterministe (moyenne=%.2f).",
+        recommandation, moyenne_generale,
+    )
+    return _compute_recommandation_fallback(moyenne_generale)
+
+
 @dataclass
 class EvaluationReport:
     """Rapport d'évaluation complet, agrégé sur toutes les questions."""
@@ -194,6 +250,7 @@ class EvaluationReport:
     forces_globales: list[str] = field(default_factory=list)
     faiblesses_globales: list[str] = field(default_factory=list)
     recommandation: str = "En attente"
+    recommandation_justification: str = ""
 
     def compute_averages(self) -> None:
         """
@@ -233,6 +290,12 @@ class EvaluationReport:
         """
         Convertit le rapport en dictionnaire pour la persistence MongoDB.
         Compatible avec le schéma d'évaluation existant (EvaluationSchema).
+
+        Le rapport est STRUCTURÉ et exploitable par le recruteur humain :
+        - scores globaux sur les 6 critères
+        - synthèse globale + forces/faiblesses
+        - décision (recommandation) + justificatif de la décision
+        - détail par question avec les justificatifs de chaque score (commentaire)
         """
         return {
             "id": str(uuid4()),
@@ -242,11 +305,13 @@ class EvaluationReport:
             "score_maitrise_technique": round(self.moyenne_maitrise_technique, 2),
             "score_soft_skills": round(self.moyenne_soft_skills, 2),
             "score_argumentation": round(self.moyenne_argumentation, 2),
+            "moyenne_generale": round(self.moyenne_generale, 2),
             "commentaires_ia": self.synthese_globale,
             "forces": self.forces_globales,
             "faiblesses": self.faiblesses_globales,
             "synthese": self.synthese_globale,
             "decision": self.recommandation,
+            "decision_justification": self.recommandation_justification,
             "decision_date": None,
             "decision_commentaire": None,
             "transcription_complete": transcript,
@@ -256,6 +321,7 @@ class EvaluationReport:
                     "question": e.question,
                     "reponse": e.reponse,
                     "scores": e.to_scores_dict(),
+                    # Justificatif des scores par question (4 sections)
                     "commentaire": e.commentaire,
                     "forces": e.forces,
                     "faiblesses": e.faiblesses,
@@ -579,8 +645,32 @@ async def evaluate_interview(
         L'ID de l'évaluation créée, ou None si échec.
     """
     # ── 1) Indexation des benchmarks ──────────────────────────────
+    # Retry forcé (CORRECTIF AUDIT) : si l'indexation a échoué au prewarm ou
+    # au premier appel, on réessaie avec une purge/re-création de la collection
+    # avant de dégrader vers l'évaluation sans contexte Few-Shot.
     try:
         indexed = ensure_benchmarks_indexed()
+        if not indexed:
+            logger.warning(
+                "Indexation des benchmarks RAG indisponible au premier essai. "
+                "Nouvelle tentative forcée..."
+            )
+            try:
+                from app.services.eval_rag_service import (
+                    load_benchmarks_from_disk,
+                    index_benchmarks_in_chromadb,
+                )
+                benchmarks = load_benchmarks_from_disk()
+                if benchmarks:
+                    count = index_benchmarks_in_chromadb(benchmarks)
+                    indexed = count > 0
+                    if indexed:
+                        logger.info(
+                            "Nouvelle tentative d'indexation réussie : %d benchmarks.",
+                            count,
+                        )
+            except Exception as retry_err:
+                logger.warning("Retry indexation échoué : %s", str(retry_err)[:200])
         if not indexed:
             logger.warning(
                 "Indexation des benchmarks RAG indisponible. "
@@ -644,7 +734,37 @@ async def evaluate_interview(
     report.synthese_globale = synthese_result.get("synthese_globale", "")
     report.forces_globales = synthese_result.get("forces_globales", [])
     report.faiblesses_globales = synthese_result.get("faiblesses_globales", [])
-    report.recommandation = synthese_result.get("recommandation", "En attente")
+    report.recommandation_justification = synthese_result.get("recommandation_justification", "")
+
+    # Normalisation de la recommandation : le LLM peut retourner une variante
+    # ("À recruter", "Rejeté", "En attente", etc.). On force l'une des 3 valeurs
+    # métier (A recruter | Revoir | Rejeter). Si la valeur est illisible ou que
+    # le LLM a échoué, un barème DÉTERMINISTE basé sur la moyenne générale prend
+    # le relais — le rapport ne reste JAMAIS bloqué sur "En attente" une fois
+    # l'évaluation terminée.
+    raw_recommandation = str(synthese_result.get("recommandation", "") or "")
+    report.recommandation = _normalize_recommandation(
+        raw_recommandation,
+        report.moyenne_generale,
+    )
+
+    if raw_recommandation and raw_recommandation.strip().lower() != report.recommandation.lower():
+        logger.info(
+            "Recommandation LLM normalisée : %r → %r",
+            raw_recommandation,
+            report.recommandation,
+        )
+
+    # Justificatif par défaut si le LLM n'en a pas fourni : le recruteur humain
+    # doit toujours comprendre POURQUOI cette décision a été prise.
+    if not report.recommandation_justification.strip():
+        report.recommandation_justification = (
+            f"Decision basee sur la moyenne generale de {report.moyenne_generale:.2f}/10 "
+            f"(pertinence {report.moyenne_pertinence:.1f}, clarte {report.moyenne_clarte:.1f}, "
+            f"coherence {report.moyenne_coherence:.1f}, maitrise technique "
+            f"{report.moyenne_maitrise_technique:.1f}, soft skills {report.moyenne_soft_skills:.1f}, "
+            f"argumentation {report.moyenne_argumentation:.1f})."
+        )
 
     logger.info(
         "Synthèse globale : moyenne=%.2f, recommandation=%s",
