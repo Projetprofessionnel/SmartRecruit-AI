@@ -53,7 +53,7 @@ Transcription LiveKit (texte brut)
         │
         ▼
 ┌─────────────────────────────────────────────────────────────┐
-│ 4. GÉNÉRATION (LLM : Gemini 3.1 Pro Preview)                │
+│ 4. GÉNÉRATION (LLM : Gemini 3.6 Flash)                │
 │    SYSTEM_PROMPT (barème 6 critères)                        │
 │    + [QUESTION] + [RÉPONSE] + [bloc Few-Shot : cas étalonnés]│
 │    → JSON {6 scores, commentaire, forces, faiblesses}       │
@@ -87,7 +87,7 @@ Le mot "RAG" recouvre deux briques distinctes :
 | Brique | Technologie | LLM ? |
 |---|---|---|
 | **Retrieval** (recherche des cas) | `sentence-transformers/all-MiniLM-L6-v2` + ChromaDB | ❌ Non — modèle d'embeddings (384 dims) |
-| **Génération** (évaluation) | Gemini **`gemini-3.1-pro-preview`** | ✅ Oui |
+| **Génération** (évaluation) | Gemini **`gemini-3.6-flash`** | ✅ Oui |
 
 > ⚠️ **Le retrieval n'utilise aucun LLM.** La similarité est calculée dans
 > l'espace vectoriel (cosinus) entre l'embedding de la question et les embeddings
@@ -97,20 +97,20 @@ Le mot "RAG" recouvre deux briques distinctes :
 Le LLM exact est défini dans `app/infrastructure/providers/gemini_llm.py` :
 
 ```python
-GEMINI_EVAL_MODEL = os.getenv("GEMINI_EVAL_MODEL", "gemini-3.1-pro-preview")
+GEMINI_EVAL_MODEL = os.getenv("GEMINI_EVAL_MODEL", "gemini-3.6-flash")
 
 def build_evaluation_llm() -> GeminiLLM:
     return GeminiLLM(model=GEMINI_EVAL_MODEL, temperature=0.2)
 ```
 
 C'est le SDK officiel **`google-genai`** (`AsyncClient`) avec le modèle
-**`gemini-3.1-pro-preview`**. Il faut `GOOGLE_API_KEY` dans l'environnement.
+**`gemini-3.6-flash`**. Il faut `GOOGLE_API_KEY` dans l'environnement.
 Le modèle est configurable via `GEMINI_EVAL_MODEL`, la température via
 `GEMINI_EVAL_TEMPERATURE` (défaut 0.2).
 
 > Note : l'agent vocal (Professeur Penpen) utilise **Groq `llama-3.3-70b-versatile`**
 > avec fallback `gpt-4o-mini` (voir `entrypoints/worker.py`). L'évaluateur, lui,
-> **n'utilise que Gemini 3.1 Pro Preview** — c'est un chemin LLM distinct, sans
+> **n'utilise que Gemini 3.6 Flash** — c'est un chemin LLM distinct, sans
 > OPENAI_API_KEY.
 
 ---
@@ -292,7 +292,7 @@ Retourne UNIQUEMENT le JSON.
 
 ### Appel LLM (`_evaluate_single_qa`)
 
-1. `llm = build_evaluation_llm()` → Gemini **`gemini-3.1-pro-preview`**
+1. `llm = build_evaluation_llm()` → Gemini **`gemini-3.6-flash`**
    (SDK `google-genai`, voir `app/infrastructure/providers/gemini_llm.py`).
 2. `await llm.generate(system_prompt=SYSTEM_PROMPT, user_prompt=prompt)` →
    un seul appel, sortie JSON forcée via `response_mime_type="application/json"`.
@@ -334,7 +334,7 @@ En cas d'échec LLM (timeout, JSON invalide…) :
 - `SYNTHESE_PROMPT` demande un JSON : `synthese_globale` (3-5 phrases),
   `forces_globales`, `faiblesses_globales`, `recommandation`
   (`A recruter` | `Revoir` | `Rejeter`), `recommandation_justification`.
-- **Même modèle** : `gemini-3.1-pro-preview`.
+- **Même modèle** : `gemini-3.6-flash`.
 - Échec → **valeurs par défaut** (`"En attente"`, synthèse automatique).
 
 ---
@@ -395,13 +395,28 @@ L'identifiant reçu (`participant_identity`) peut être :
 
 ## 10. Points d'entrée & garde anti-double
 
-### Trois chemins convergent vers `runner.evaluate_interaction_async`
+### Quatre chemins convergent vers `runner.evaluate_interaction_async`
 
 | Déclencheur | Fichier |
 |---|---|
 | `POST /interview/end` (raccrochage candidat) | `app/api/main.py` → `_trigger_evaluation_if_needed` |
-| Worker `_shutdown_agent()` (room.disconnected) | `entrypoints/worker.py` |
+| Worker `_shutdown_agent()` (room.disconnected) | `entrypoints/worker.py` → `_notify_evaluate_background()` (HTTP fire-and-forget) |
+| `POST /orchestrator/evaluate-background` | `app/api/main.py` → garde anti-double + `asyncio.create_task` |
 | `POST /orchestrator/evaluate-transcript` | `app/api/main.py` |
+
+> **Correctif rapidité — découplage du cycle de vie LiveKit** : le shutdown du
+> worker n'exécute plus l'évaluation lourde dans son propre event loop (tuée au
+> teardown du job). Il notifie l'API Orchestrator via `_notify_evaluate_background()`
+> (POST `{candidat_id, transcription}`, thread daemon, timeout 10 s) ; l'API
+> répond immédiatement et lance `evaluate_interaction_async` en tâche de fond.
+> `ORCHESTRATOR_URL` (défaut `http://localhost:8081` ; `http://orchestrator-api:8081`
+> dans Docker-compose).
+
+> **Correctif rapidité — évaluation LLM parallélisée** : dans `evaluate_interview()`,
+> les paires Q/R sont évaluées **en parallèle** avec un sémaphore `EVAL_CONCURRENCY`
+> (défaut `3`, configurable en env) au lieu d'être séquentielles. L'ordre des
+> résultats est préservé (`asyncio.gather`) et le temps total est réduit d'un
+> facteur ~3.
 
 ### Garde anti-double (`evaluation_status`)
 
@@ -446,13 +461,15 @@ Ne bloque jamais le flux vocal.
 
 ```bash
 # Nécessaire
-GOOGLE_API_KEY=AIza...           # LLM Gemini 3.1 Pro Preview (évaluation)
+GOOGLE_API_KEY=AIza...           # LLM Gemini 3.6 Flash (évaluation)
 
 # Optionnel
-GEMINI_EVAL_MODEL=gemini-3.1-pro-preview   # modèle d'évaluation
+GEMINI_EVAL_MODEL=gemini-3.6-flash        # modèle d'évaluation
 GEMINI_EVAL_TEMPERATURE=0.2                # température de génération
 RAG_TOP_K=3                      # cas similaires par question
 RAG_SIMILARITY_THRESHOLD=0.80    # seuil de similarité cosinus
+EVAL_CONCURRENCY=3               # appels LLM simultanés pendant l'évaluation (défaut 3)
+ORCHESTRATOR_URL=http://localhost:8081  # API Orchestrator (worker → évaluation arrière-plan)
 CHROMA_PERSIST_DIR=./chroma_db   # si ChromaDB local
 # ou CHROMA_HOST / CHROMA_API_KEY / CHROMA_TENANT / CHROMA_DATABASE (cloud)
 ```
@@ -470,7 +487,7 @@ ChromaDB — collection "eval_benchmarks"
         ▼
         │  top-K cas ≥ 0.80 → bloc Few-Shot
         ▼
-LLM Gemini 3.1 Pro Preview (gemini-3.1-pro-preview)
+LLM Gemini 3.6 Flash (gemini-3.6-flash)
         │  6 scores + commentaire + forces + faiblesses (JSON)
         ▼
 MongoDB — candidats.evaluations[] (rapport complet)

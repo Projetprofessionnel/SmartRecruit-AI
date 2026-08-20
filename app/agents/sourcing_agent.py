@@ -139,7 +139,7 @@ def _extract_cv_via_gemini_structured(pdf_path: Path, max_retries: int = 3) -> O
             return None
 
         client = genai.Client(api_key=api_key)
-        model = "gemini-3.6-flash"
+        model = "gemini-3.5-flash"
 
         images = pdf2image.convert_from_path(str(pdf_path), dpi=200)
         logger.info("Gemini structured : %d page(s) converties depuis %s", len(images), pdf_path.name)
@@ -159,14 +159,20 @@ def _extract_cv_via_gemini_structured(pdf_path: Path, max_retries: int = 3) -> O
             temperature=0.1,
         )
 
+        # API Chat recommandée par le SDK google-genai : `Chat.send_message`
+        # au lieu de `Models.generate_content` (le warning AFC
+        # « Direct use of automatic function calling ... is not recommended »
+        # disparaît). Session one-shot = historique vide = comportement
+        # identique à generate_content, avec retry par session propre.
+        chat = client.chats.create(
+            model=model,
+            config=generate_content_config,
+        )
+
         last_error: Optional[Exception] = None
         for attempt in range(max_retries):
             try:
-                response = client.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=generate_content_config,
-                )
+                response = chat.send_message(contents)
 
                 if response.parsed is not None:
                     parsed: CVDataSchema = response.parsed
@@ -267,13 +273,18 @@ async def extract_structured_cv_from_text(cv_text: str, max_retries: int = 3) ->
             temperature=0.1,
         )
 
+        # API Chat recommandée par le SDK google-genai (`Chat.send_message`
+        # au lieu de `Models.generate_content`) — supprime le warning AFC
+        # « Direct use of automatic function calling ... is not recommended »
+        # des logs. Session one-shot = historique vide = appel équivalent.
+        chat = client.chats.create(
+            model=model,
+            config=generate_content_config,
+        )
+
         for attempt in range(max_retries):
             try:
-                response = client.models.generate_content(
-                    model=model,
-                    contents=prompt,
-                    config=generate_content_config,
-                )
+                response = chat.send_message(prompt)
 
                 if response.parsed is not None:
                     parsed: CVDataSchema = response.parsed

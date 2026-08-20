@@ -152,7 +152,11 @@ SmartRecruit est un **système multi-agents d'entretien vocal automatisé** qui 
 
 **Shutdown** :
 - Sauvegarde finale de la mémoire Redis
-- Déclenchement de l'évaluation RAG Few-Shot via `runner.py`
+- Déclenchement de l'évaluation RAG Few-Shot **par HTTP fire-and-forget**
+  vers l'API Orchestrator (`POST /orchestrator/evaluate-background`) — l'évaluation
+  lourde ne s'exécute plus dans le cycle de vie de la room LiveKit, elle tourne en
+  tâche de fond côté API et survit au teardown du job (correctif rapidité ;
+  `ORCHESTRATOR_URL`, défaut `http://localhost:8081`)
 - Nettoyage du lock Redis
 
 **Fichiers** : `entrypoints/worker.py`, `app/application/agent/recruteur_agent.py`, `app/application/agent/memory.py`, `app/config/context.py`, `app/infrastructure/providers/context.py`
@@ -251,11 +255,16 @@ node_sourcing → node_matching → should_interview (routeur)
 
 `node_evaluation` n'est **pas chaîné automatiquement** après l'entretien. Il est déclenché par :
 
-1. **Worker** `entrypoints/worker.py` — dans `_shutdown_agent()` à la déconnexion du candidat
+1. **Worker** `entrypoints/worker.py` — dans `_shutdown_agent()` à la déconnexion du
+   candidat : il envoie la transcription par **HTTP fire-and-forget** à
+   `POST /orchestrator/evaluate-background` (correctif rapidité : l'évaluation
+   lourde ne bloque plus le shutdown LiveKit et survit au teardown de la room)
 2. **API** `POST /interview/end` — signalé par le frontend
-3. **API** `POST /orchestrator/evaluate-transcript` — endpoint dédié
+3. **API** `POST /orchestrator/evaluate-background` — endpoint arrière-plan qui
+   marque `evaluation_status=in_progress` puis lance la tâche asynchrone
+4. **API** `POST /orchestrator/evaluate-transcript` — endpoint dédié
 
-Tous ces chemins convergent vers `runner.py` → `evaluation_agent.evaluate_interview()`.
+Tous ces chemins convergent vers `runner.py` → `evaluation_agent.evaluate_interview()`. Depuis ce correctif, les paires Q/R sont évaluées **en parallèle** (`EVAL_CONCURRENCY`, défaut 3) au lieu d'être séquentielles, ce qui réduit le temps d'évaluation d'un facteur ~3.
 
 ### 3.3 Services Partagés
 
@@ -270,14 +279,25 @@ Tous ces chemins convergent vers `runner.py` → `evaluation_agent.evaluate_inte
 
 ## 4. Points d'Entrée
 
-L'application expose 3 serveurs distincts :
+**Une seule API REST tourne sur le port 8081** : `app/api/main.py`. Elle
+contient désormais TOUTES les routes consommées par le frontend —
+`/system/status`, `/system/refresh-scan`, `/candidats`,
+`/orchestrator/run-stream`, `/orchestrator/interrupt`,
+`/orchestrator/run-pipeline`, `/orchestrator/evaluate-transcript`,
+`/orchestrator/evaluate-background`, `/interview/validate/{token}`,
+`/interview/end`, `/reports/download/{candidat_id}` — et son router
+`/orchestrator` est inclus via `app.include_router(router)`.
 
 | Port | Fichier | Description |
 |------|---------|-------------|
-| **8081** | `entrypoints/api.py` | API REST principale (candidats, évaluations, rapports, matching) |
-| **8081** | `app/api/main.py` | API d'orchestration (pipeline, status, interview, évaluation) *(monté sur le même port via l'include du router)* |
+| **8081** | `app/api/main.py` | API unique : orchestration + candidats + statut + interview + évaluation + rapports |
 | **6080** | `entrypoints/token_server.py` | Serveur de jetons LiveKit + interface web statique |
 | **—** | `entrypoints/worker.py` | Worker LiveKit (agent vocal, CLI) |
+
+> ⚠️ `entrypoints/api.py` (API REST héritée : `/sourcing/process-cv`,
+> `/sourcing/match`, `/reports/{evaluation_id}/decision`) est une **alternative**
+> et ne doit **pas** être lancé en parallèle sur le même port 8081 (conflit de
+> binding). `app.api.main` suffit au fonctionnement complet du dashboard.
 
 ---
 
@@ -376,16 +396,13 @@ GROQ_API_KEY=<clé Groq>
 ## 8. Commandes de Démarrage
 
 ```bash
-# 1. API d'orchestration (port 8081)
+# 1. API unique (orchestration + candidats + statut + interview + évaluation + rapports)
 python -m app.api.main
 
-# 2. API REST (port 8081, montée avec la précédente)
-python -m entrypoints.api
-
-# 3. Serveur de jetons LiveKit (port 6080)
+# 2. Serveur de jetons LiveKit (port 6080)
 python -m entrypoints.token_server
 
-# 4. Worker vocal LiveKit (CLI — rejoint automatiquement les rooms)
+# 3. Worker vocal LiveKit (CLI — rejoint automatiquement les rooms)
 python -m entrypoints.worker start
 ```
 

@@ -70,17 +70,73 @@ Tous les champs extraits par **Gemini OCR** (`profil`, `experience_years`, `dipl
 | **Pipeline orchestrateur** | `app/application/sourcing_matching/pipeline.py` | Flux complet : sourcing → embedding → matching → shortlist MongoDB |
 | **Vector DB config** | `app/config/vector_db.py` | Client ChromaDB (cloud HTTP ou local persistent), collection `cv_embeddings` |
 
+### Formule du score hybride de matching (v2.2.0)
+
+Le score final d'adéquation d'un candidat est **100% dynamique** : il ne repose sur aucune valeur fixe, aucun recalibrage min-max, aucun cache. Il combine deux sous-scores :
+
+```
+S_final = W_vector × S_vec + W_skills × S_skills
+```
+
+| Symbole | Définition | Valeur |
+|---|---|---|
+| `S_vec` | Similarité **cosinus brute** entre l'embedding du profil CV et celui du profil JD | `cos(θ) ∈ [0, 1]` |
+| `S_skills` | Précision de couverture des compétences requises | `|Compétences requises ∩ Compétences candidat| / |Compétences requises|` |
+| `W_vector` | Poids de la composante sémantique vectorielle | `0.7` |
+| `W_skills` | Poids de la composante compétences | `0.3` |
+| `S_final` | Score final retenu pour la shortlist (`matching_score`) | `S_final ∈ [0, 1]` |
+
+**Calcul du cosinus brut** (`S_vec`) — embeddings produits par le modèle `all-MiniLM-L6-v2` (384 dimensions) sur les profils textuels concentrés (`build_matching_profile` / `build_jd_profile_from_text`) :
+
+```
+                  CV⃗ · JD⃗
+S_vec = cos(θ) = ───────────
+                 ‖CV⃗‖ × ‖JD⃗‖
+```
+
+**Calcul de la précision des compétences** (`S_skills`) — pour chaque compétence requise par la fiche de poste, on vérifie si le candidat la possède (comparaison normalisée : minuscules, suppression des parenthèses) :
+
+```
+                |Compétences requises ∩ Compétences candidat|
+S_skills = ───────────────────────────────────────────────────
+                        |Compétences requises|
+```
+
+> Choix de la précision plutôt que l'indice de Jaccard (`|intersection| / |union|`) : le Jaccard pénalisait doublement les CVs riches en compétences hors périmètre (dénominateur `|union|` gonflé) et retombait très souvent à 0.0. Combiné à l'ancien recalibrage min-max (voir correctif ci-dessous), il produisait un score constant.
+
+#### Exemple numérique concret
+
+Soit une fiche de poste « Data Scientist » exigeant : `{Python, SQL, Machine Learning, NLP, Docker}` (5 compétences requises).
+
+| Candidat | `S_vec` (cosinus brut) | Compétences candidat | `S_skills` | `S_final = 0.7·S_vec + 0.3·S_skills` |
+|---|---|---|---|---|
+| A — profil très proche | 0.62 | Python, SQL, ML, NLP, Docker (5/5) | 1.0 | `0.7×0.62 + 0.3×1.0 = 0.734` ✅ shortlisté |
+| B — profil moyen | 0.55 | Python, SQL (2/5) | 0.4 | `0.7×0.55 + 0.3×0.4 = 0.505` ❌ rejeté |
+| C — profil faible | 0.45 | Excel (0/5) | 0.0 | `0.7×0.45 + 0.3×0.0 = 0.315` ❌ rejeté |
+| D — skills parfaits, cosinus moyen | 0.50 | Python, SQL (2/2 exigées si JD exige 2) | 1.0 | `0.7×0.50 + 0.3×1.0 = 0.650` ✅ shortlisté |
+
+**Interprétation managériale** : le cosinus mesure la **proximité sémantique globale** des profils textuels ; la précision compétences mesure la **couverture des exigences formalisées** de la fiche de poste. Un candidat qui possède toutes les compétences requises compense un cosinus moyen (cas D) ; un candidat très proche sémantiquement mais sans les compétences explicites ne passe pas le seuil (cas C).
+
+#### Correctif v2.2.0 — pourquoi le score était bloqué à 0.60 % pour tous les candidats
+
+Le bug observé (« tous les candidats shortlistés affichent 60 % ») n'était **pas** un fallback dans un bloc `except` mais la combinaison de deux mécanismes :
+
+1. **Recalibrage min-max saturant** : l'ancien code projetait le cosinus brut de `[0.15, 0.65] → [0, 1]` et **saturait tout cosinus ≥ 0.65 à 1.0**. Or, le cosinus brut typique d'un matching CV↔JD inter-domaine avec `all-MiniLM-L6-v2` se situe justement dans `[0.40, 0.65]` : tous les bons candidats recevaient `S_vec = 1.0`.
+2. **Jaccard à 0** : `|intersection| / |union|` s'effondrait à `0.0` dès que le CV contenait des compétences hors périmètre (dénominateur gonflé) ou que l'extraction des compétences de la fiche de poste n'était pas alignée textuellement.
+
+Résultat : `S_final = 0.6 × 1.0 + 0.4 × 0.0 = 0.60` pour **chaque** candidat shortlisté — exactement le seuil donc, d'où l'affichage systématique de 60 %. Le correctif supprime le bornage min-max (utilisation du cosinus brut), remplace le Jaccard par la précision et ajuste les poids à `0.7 / 0.3`. Chaque exécution du pipeline recalcule les scores : aucun cache statique, la valeur est réécrite dans MongoDB (`matching_score`) et la collection `shortlists` (`score_cosinus`) à chaque run.
+
 ### OCR via Google Gemini Vision API pour PDFs scannés
 
 L'extraction de texte des PDFs suit une stratégie à plusieurs niveaux :
 
-1. **Gemini Vision API** (`google-genai` via `gemini-3.6-flash`) — **moteur OCR prioritaire** : conversion page → image (via `pdf2image` à 200 DPI) → reconnaissance IA. Gratuit, très précis, support français/anglais.
+1. **Gemini structured output** (`google-genai` via `gemini-3.5-flash`) — **chemin unique** pour la structuration des CV : `_extract_cv_via_gemini_structured()` convertit chaque page en image (via `pdf2image` à 200 DPI) et demande un JSON conforme au schéma Pydantic `CVDataSchema`. Gratuit, très précis, support français/anglais.
 2. **PyMuPDF** — fallback : extraction du texte sélectionnable pour les PDFs textuels.
 3. **pdfminer.six** — dernier fallback pour PDFs textuels complexes.
 
 #### Gestion des quotas et rate-limiting
 
-Le modèle `gemini-3.6-flash` (free tier) est limité à **20 requêtes/jour**. La fonction `_extract_with_gemini` intègre un **retry automatique avec backoff exponentiel** (5s, 10s, 20s) sur les erreurs 429 (`RESOURCE_EXHAUSTED`) pour chaque page du PDF.
+Les appels Gemini intègrent un **retry avec backoff exponentiel** sur les erreurs 429 (`RESOURCE_EXHAUSTED`) — attente `2^tentative × 5s` pour le sourcing, délai `retryDelay` retourné par Google pour l'évaluation (borné à 65 s). Les appels passent par l'**API Chat one-shot** (`client.chats.create(...).send_message(...)`) conformément à la recommandation du SDK `google-genai` (évite le warning « Direct use of automatic function calling (AFC) in Models.generate_content is not recommended »).
 
 Si Gemini échoue après 3 tentatives, le système passe automatiquement aux fallbacks PyMuPDF/pdfminer.
 
@@ -142,7 +198,25 @@ Chaque cas du fichier `data/benchmarks/eval_benchmarks.json` :
 | `app/services/eval_rag_service.py` | Chargement/versionnage des benchmarks, indexation ChromaDB, recherche sémantique, seuil, extraction des paires Q/R |
 | `app/agents/evaluation_agent.py` | Prompt Few-Shot, appel LLM, parsing des 6 scores + justifications, agrégation finale, persistance MongoDB |
 | `app/application/evaluation/runner.py` | Délégation « backward-compatible » vers `evaluate_interview()` |
+| `app/infrastructure/providers/gemini_llm.py` | Fournisseur LLM Gemini (3.6 Flash) via le SDK `google-genai` — API Chat, retry sur quota 429 |
 | `app/orchestration/graph.py` | Nœud `node_evaluation` du graphe |
+
+#### Fournisseur LLM Gemini (`app/infrastructure/providers/gemini_llm.py`)
+
+L'évaluation RAG Few-Shot (et la synthèse globale) passent par **Gemini 3.6 Flash** via le SDK officiel `google-genai`. Le module expose :
+
+- `GeminiLLM.generate(*, system_prompt, user_prompt) -> str` — méthode unique, asynchrone
+- `build_evaluation_llm() -> GeminiLLM` — fabrique du LLM d'évaluation
+
+**API Chat (et non `Models.generate_content`)** : le SDK déconseille l'utilisation directe de `Models.generate_content` (« Direct use of automatic function calling (AFC) in Models.generate_content is not recommended. Instead, we recommend to use AFC in Chat.send_message »). Tous les appels créent donc une **session `Chat` one-shot** — `client.chats.create(model=..., config=...).send_message(...)` — avec historique vide, ce qui est strictement équivalent à un appel `generate_content` tout en suivant la recommandation officielle du SDK et en supprimant le warning des logs. Cette règle s'applique aussi aux appels Gemini du **sourcing agent** (`sourcing_agent.py`).
+
+**Gestion du quota (429 RESOURCE_EXHAUSTED)** : chaque appel intègre un retry automatique qui attend le délai `retryDelay` retourné par Google (borné à 65 s) puis relance, jusqu'à `GEMINI_EVAL_MAX_RETRIES` fois. Sans cela, toutes les questions d'un entretien seraient marquées non évaluées en cas de pic de charge sur le free tier.
+
+| Variable d'environnement | Défaut | Description |
+|---|---|---|
+| `GEMINI_EVAL_MODEL` | `gemini-3.5-flash` | Modèle utilisé pour l'évaluation RAG Few-Shot |
+| `GEMINI_EVAL_TEMPERATURE` | `0.2` | Température basse pour une notation cohérente et reproductible |
+| `GEMINI_EVAL_MAX_RETRIES` | `3` | Nombre de tentatives par appel en cas d'erreur 429 |
 
 ### Flux complet (transcription → rapport)
 
@@ -158,6 +232,50 @@ Transcription complète (Redis ou body API)
   → _generate_synthese() : synthèse globale LLM (forces/faiblesses, recommandation)
   → MongoDB : $push du rapport dans candidats.evaluations + decision_status=EVALUATED
 ```
+
+---
+
+## Rapport PDF d'évaluation (v2.2.0)
+
+Une fois l'évaluation terminée (`decision_status = EVALUATED`), le recruteur peut télécharger en un clic un **rapport PDF structuré** généré à la volée par le backend. Le module ne lit jamais le PDF en base : il reconstruit un document de synthèse à partir du JSON d'évaluation du candidat.
+
+### Module de génération (`app/utils/pdf_generator.py`)
+
+| Composant | Rôle |
+|---|---|
+| `generate_candidate_pdf_report(report_json: dict) -> bytes` | Construit le PDF en mémoire (`io.BytesIO`) et retourne les octets — aucune écriture disque |
+| `_sanitize_text(value) -> str` | Assainit le texte pour l'encodage WinAnsi (voir ci-dessous) |
+| `SimpleDocTemplate` + `Platypus` | Mise en page letter, marges 36 pt, flux de « flowables » (`Paragraph`, `Table`, `HRFlowable`, `KeepTogether`) |
+
+**Structure du rapport généré (5 sections) :**
+
+1. **En-tête** — "SmartRecrut AI — Rapport d'Évaluation", identité candidat, email, score matching CV (%), moyenne entretien (/10), décision finale colorée et date ;
+2. **Synthèse & justification** — la synthèse RAG Few-Shot du candidat + la justification de la décision (`decision_justification`) ;
+3. **Tableau des notes métriques** — les 6 critères (pertinence, clarté, cohérence, maîtrise technique, soft skills, argumentation) disposés en 2 colonnes de 2 paires ;
+4. **Forces / Faiblesses** — deux colonnes sur fonds vert (`#DCFCE7`) et rouge (`#FEE2E2`) ;
+5. **Transcripteur question par question** — chaque échange `Question / Réponse / Analyse agent` groupé via `KeepTogether` pour ne jamais séparer une question de sa réponse entre deux pages.
+
+**Charte graphique** (cohérente avec le dashboard) : bleu nuit `#1E3A8A` (titres/en-têtes), teal `#0D9488`, gris sombre `#1F2937` (texte), gris clair `#F3F4F6` (fonds), vert `#16A34A` / orange `#D97706` / rouge `#DC2626` selon la décision.
+
+> **Cas particulier — encodage WinAnsi** : les polices standard de ReportLab (Helvetica) ne savent encoder que le jeu de caractères `cp1252`. Les réponses LLM contiennent fréquemment des émojis ou des symboles hors de ce jeu (ex. `😀`, `🚀`, tirets longs) qui faisaient planter `doc.build()` avec une `UnicodeEncodeError`. `_sanitize_text()` parcourt chaque caractère et remplace ceux non encodables par un équivalent lisible (`—` → `-`, `«` → `"`, `…` → `...`, sinon `?`).
+
+### Route de téléchargement (`app/api/main.py`)
+
+```
+GET /candidats/{candidat_id}/pdf-report
+→ 200 : application/pdf, Content-Disposition: attachment; filename="Rapport_Evaluation_{nom}.pdf"
+→ 404 : candidat introuvable
+→ 400 : aucune évaluation disponible (entretien non terminé)
+→ 500 : échec de génération (exception loggée, jamais silencieuse)
+```
+
+**Implémentation :**
+- **Résolution du candidat** : `resolve_candidat_doc()` (ObjectId, uuid, email, room LiveKit) — même mécanisme que l'évaluation ;
+- **`_build_report_payload(doc)`** : helper factorisé qui extrait la dernière évaluation du tableau `evaluations`, reconstruit le détail question par question pour les **anciens rapports** (rétrocompatibilité via la transcription brute : `_build_evaluations_detail_from_transcript`), et masque les identifiants techniques des « candidats fantômes » (nom/email hexadécimaux remplacés par des valeurs neutres). Il est partagé par la route JSON `GET /reports/download/{candidat_id}` et la route PDF — **zéro duplication de logique métier** ;
+- **Nom de fichier** : `Rapport_Evaluation_{nom}.pdf` (espaces remplacés par `_`) ;
+- **Dépendance** : `reportlab>=4.0.0` déclarée dans `requirements.txt`.
+
+**Branchement frontend** : le bouton « Rapport » de `CandidatesTable.jsx` ouvre désormais `${API_BASE}/candidats/{id}/pdf-report` (navigateur → téléchargement direct du PDF) au lieu de l'ancien JSON `/reports/download/{id}`.
 
 ---
 
@@ -246,7 +364,11 @@ SOURCED → MATCHED → READY_FOR_INTERVIEW → INTERVIEW_COMPLETED → EVALUATE
 - **Pipeline considéré actif** : `any_pipeline_running()` retourne `true` tant qu'il existe des candidats en `READY_FOR_INTERVIEW` ou `INTERVIEW_COMPLETED`. Le bouton "Pipeline en cours..." du frontend reste donc actif jusqu'à l'évaluation du dernier candidat shortlisté (polling `GET /system/status` toutes les 5 s).
 - **Persistance des scores** : `matching_score` est écrit dans le document candidat par `node_matching` (pipeline mono-CV) et par la Phase 2 du batch SSE. Le `GET /candidats` effectue en plus un **backfill** depuis la collection `shortlists` (`score_cosinus`) pour les anciens candidats afin de ne jamais afficher 0.0 %.
 - **Résolution du candidat** : l'identifiant transporté dans le `room_name` LiveKit (`recrut-{préfixe}-interview`) est un ObjectId tronqué à 12 caractères ; la fonction `resolve_candidat_doc()` (dans `app/agents/evaluation_agent.py`) retrouve le vrai document par préfixe ObjectId, uuid, ou email — utilisée par `POST /interview/end` et le worker pour charger le bon contexte.
-- **Garde anti-double évaluation** : `POST /interview/end` et le worker (`_shutdown_agent`) partagent une même garde basée sur `decision_status == "EVALUATED"` ou `evaluation_status in ("in_progress", "done")`. Le déclencheur écrit `evaluation_status: "in_progress"` avant de lancer la tâche asynchrone ; `evaluate_interview()` le passe à `"done"` une fois le rapport persisté. Ainsi, quel que soit celui des deux chemins qui se déclenche en premier, l'évaluation n'est jamais lancée deux fois.
+- **Garde anti-double évaluation** : les trois déclencheurs (`POST /interview/end`, le worker `_shutdown_agent`, `POST /orchestrator/evaluate-background`) partagent une même garde basée sur `decision_status == "EVALUATED"` ou `evaluation_status in ("in_progress", "done")`. Le déclencheur écrit `evaluation_status: "in_progress"` avant de lancer la tâche asynchrone ; `evaluate_interview()` le passe à `"done"` une fois le rapport persisté. Ainsi, quel que soit le chemin qui se déclenche en premier, l'évaluation n'est jamais lancée deux fois.
+- **Évaluation découplée du cycle de vie LiveKit (correctif rapidité)** : le shutdown du worker n'exécute plus l'évaluation lourde (RAG + embeddings + N appels LLM) dans le processus vocal. Il envoie la transcription par HTTP fire-and-forget à **`POST /orchestrator/evaluate-background`** (thread daemon, timeout 10 s), qui la traite en tâche de fond dans le processus API — l'évaluation survit au teardown de la room LiveKit. URL configurable via `ORCHESTRATOR_URL` (défaut `http://localhost:8081` ; `http://orchestrator-api:8081` dans Docker).
+- **Préchargement du modèle d'embeddings** : `prewarm()` charge `sentence-transformers/all-MiniLM-L6-v2` au démarrage du worker (et non à la fermeture du job), avant l'indexation des benchmarks RAG exécutée en arrière-plan.
+- **Timeouts de shutdown LiveKit augmentés** : `drain_timeout=120`, `session_end_timeout=60`, `shutdown_process_timeout=90` dans `WorkerOptions` (champs du SDK `livekit-agents`).
+- **Évaluation LLM parallélisée** : dans `evaluate_interview()`, les paires Q/R sont évaluées **en parallèle** avec un sémaphore `EVAL_CONCURRENCY` (défaut `3`) — l'ordre des résultats est préservé et le temps total d'une évaluation est réduit d'un facteur ~3.
 - **Transcription rechargée depuis Redis** : le frontend du candidat (`LiveKitRoomWindow.jsx`) ne transporte pas la transcription (le STT tourne côté worker). `POST /interview/end` recharge donc automatiquement la conversation depuis Redis (`interview_memory:v1:{room_name}`) via le `livekit_room` stocké en base, avant de déclencher l'évaluation. Le champ `transcription` du body reste prioritaire s'il est rempli.
 
 ---
@@ -297,6 +419,7 @@ client = chromadb.PersistentClient(path="./data/chroma_db")
 | `CHROMA_TENANT` | Oui (cloud) | Tenant ID ChromaDB |
 | `CHROMA_DATABASE` | Oui (cloud) | Nom de la base de données |
 | `CHROMA_PERSIST_DIR` | Non (local) | Répertoire de persistance (défaut: `./data/chroma_db`) |
+| `CHROMA_BATCH_SIZE` | Non | Taille des lots d'insertion dans ChromaDB Cloud (défaut: `250` ; limite serveur ~300 par requête `add()`/`upsert()`) |
 
 ---
 
@@ -327,6 +450,7 @@ client = chromadb.PersistentClient(path="./data/chroma_db")
 | `POST` | `/orchestrator/run-stream` | **Flux SSE** : exécute sourcing → matching → LiveKit pour tous les CVs scannés automatiquement |
 | `POST` | `/orchestrator/interrupt` | **Arrêt d'urgence** du pipeline en cours |
 | `POST` | `/orchestrator/evaluate-transcript` | Évalue une transcription d'entretien via RAG Few-Shot |
+| `POST` | `/orchestrator/evaluate-background` | Déclenche l'évaluation RAG Few-Shot **en arrière-plan** dans le processus API — appelé par le shutdown du worker LiveKit (fire-and-forget) |
 
 ### Entretien vocal
 
@@ -342,6 +466,9 @@ client = chromadb.PersistentClient(path="./data/chroma_db")
 | `GET` | `/reports/candidat/{candidat_id}` | Rapport RH complet : profil + évaluations + décision |
 | `POST` | `/reports/{evaluation_id}/decision` | Enregistre la décision RH (Validé / Rejeté / En attente) |
 | `GET` | `/reports/download/{candidat_id}` | Télécharge le rapport RH au format JSON |
+| `GET` | `/candidats/{candidat_id}/pdf-report` | Génère **à la volée** le rapport PDF d'évaluation (application/pdf, téléchargeable) — utilisé par le bouton « Rapport » du dashboard |
+
+> Détail de l'implémentation PDF : voir la section **« Rapport PDF d'évaluation (v2.2.0) »** ci-dessous.
 
 ### Exemple de flux SSE
 
@@ -426,6 +553,7 @@ App.jsx
 | **Terminal de logs** | Zone défilante avec timestamps, types colorés (info, succès, erreur, système) |
 | **Indicateur Live** | Badge vert animé "SSE Connecté" / "Live" |
 | **Reset automatique** | Réinitialise tous les nœuds à "En attente" après interruption ou fin du pipeline |
+| **Son de fin 🔔** | Joue `frontend/src/assets/fin.mp3` **au moment exact** où le dernier agent s'arrête et où le rapport final est généré (détection de `all_evaluated=true` via `GET /system/status`) — une seule fois par run, réarmé à chaque lancement de pipeline |
 
 **Code couleur des nœuds :**
 
@@ -573,9 +701,10 @@ ENTRYPOINT (candidat rejoint la room)
        └── (pendant l'entretien) → chaque message est persisté dans Redis
             via le handler on_conversation_item_added
 
-SHUTDOWN (room.disconnected)
+SHUTDOWN (via ctx.add_shutdown_callback — mécanisme officiel LiveKit)
   │
   ├── InterviewMemory.save() → dernière sauvegarde (flush buffer)
+  ├── Déclenchement garde anti-double → évaluation RAG Few-Shot
   ├── Fermeture du client Redis mémoire
   └── Redis lock DELETE → libère la room
 ```
@@ -617,6 +746,7 @@ Le `Dockerfile` a été optimisé pour :
 - **Éviter les packages GPU inutiles** : PyTorch est installé depuis l'index CPU-only (`--extra-index-url https://download.pytorch.org/whl/cpu`), ce qui évite le téléchargement de ~366 MB de packages CUDA (`nvidia_cudnn`, etc.)
 - **Installation par étapes** : Les packages sont groupés par dépendance pour une meilleure résilience réseau et un meilleur cache Docker
 - **Poppler-utils inclus** : nécessaire pour `pdf2image` (conversion PDF → images pour Gemini OCR)
+- **HF_TOKEN au build** : les modèles Silero VAD et sentence-transformers sont pré-téléchargés au build Docker. Passer `HF_TOKEN` comme build arg évite les rate-limits HuggingFace : `docker compose build` (le token est lu depuis `.env` via `args` dans `docker-compose.yml`)
 
 ---
 
@@ -657,10 +787,8 @@ Le `Dockerfile` a été optimisé pour :
 │   │   │       └── context.py
 │   │   ├── providers/
 │   │   │   ├── context.py          # InterviewContext + load_interview_context (RAG PDF)
-│   │   │   ├── llm.py
-│   │   │   ├── stt.py
-│   │   │   ├── tts.py
-│   │   │   └── turn_handling.py
+│   │   │   ├── gemini_llm.py       # LLM Gemini pour l'évaluation RAG Few-Shot
+│   │   │   └── turn_handling.py    # Configuration du tour de parole
 │   │   └── redis/
 │   │       └── client.py
 │   ├── models/
@@ -670,7 +798,9 @@ Le `Dockerfile` a été optimisé pour :
 │   │   ├── __init__.py
 │   │   ├── state.py               # RecruitmentState (TypedDict)
 │   │   └── graph.py               # StateGraph 6 nœuds + routeur conditionnel
-│   └── static/
+│   └── utils/
+│       ├── __init__.py
+│       └── pdf_generator.py       # Génération du rapport PDF (ReportLab)
 ├── frontend/
 │   ├── index.html
 │   ├── eslint.config.js
@@ -716,9 +846,9 @@ Candidat rejoint la room (recrut-{préfixe}-interview)
   → Accueil vocal personnalisé : "Bonjour {Nom}, je suis le
     Professeur Penpen, votre recruteur..." — l'agent salue le
     candidat avant de poser ses questions
-  → Candidat (voix) → Deepgram STT → LLM → ElevenLabs TTS → Candidat (audio)
-                           ↓                        ↓
-                      Redis (mémoire)        Évaluation RAG Few-Shot
+  → Candidat (voix) → Deepgram STT → LLM (OpenAI GPT-5.3) → Cartesia TTS → Candidat (audio)
+                           ↓                                    ↓
+                      Redis (mémoire)                    Évaluation RAG Few-Shot
                                               (6 scores + forces/faiblesses)
                                                ↓
                                         MongoDB.candidats
@@ -753,7 +883,7 @@ SystemStatus  → GET  /system/status           (polling 5s)
 LangGraphVisualizer → POST /orchestrator/run-stream (SSE ReadableStream)
                     → émet pipeline:complete / pipeline:error / candidate:update
   ↓
-CandidatesTable → GET /reports/download/{id}  (bouton Rapport)
+CandidatesTable → GET /candidats/{id}/pdf-report (bouton Rapport → PDF application/pdf)
                 → window.open(/room?token=...) (bouton Visio)
                 ← événement candidate:update    (mise à jour temps réel)
   ↓
@@ -790,13 +920,40 @@ CHROMA_DATABASE=SmartRecrutAI-db
 # Mode Local (utilisé si CHROMA_HOST n'est pas défini)
 # CHROMA_PERSIST_DIR=./data/chroma_db
 
-# Gemini OCR — clé gratuite : https://aistudio.google.com/app/apikey
+# Taille des lots d'insertion ChromaDB (défaut 250 — la limite serveur
+# Cloud est ~300 documents par requête add()/upsert())
+# CHROMA_BATCH_SIZE=250
+
+# Gemini — clé gratuite : https://aistudio.google.com/app/apikey
 GOOGLE_API_KEY=AIzaSy...
 
-# STT / LLM / TTS keys
-DEEPGRAM_API_KEY=...
-ELEVEN_API_KEY=...
-GROQ_API_KEY=...
+# Évaluation RAG Few-Shot — modèle, température et retries Gemini
+# (utilisés par app/infrastructure/providers/gemini_llm.py)
+# GEMINI_EVAL_MODEL=gemini-3.5-flash
+# GEMINI_EVAL_TEMPERATURE=0.2
+# GEMINI_EVAL_MAX_RETRIES=3
+
+# Hugging Face Token (évite le rate-limit au build Docker)
+# https://huggingface.co/settings/tokens
+HF_TOKEN=hf_...
+
+# Orchestrator API — utilisée par le worker LiveKit pour déclencher
+# l'évaluation en arrière-plan (POST /orchestrator/evaluate-background).
+# Par défaut http://localhost:8081 ; dans Docker : http://orchestrator-api:8081
+ORCHESTRATOR_URL=http://localhost:8081
+
+# Évaluation LLM parallélisée — nombre d'appels Gemini simultanés
+# pendant l'évaluation d'un entretien (défaut 3)
+EVAL_CONCURRENCY=3
+
+# RAG Few-Shot — nombre de cas étalonnés et seuil de similarité
+# RAG_TOP_K=3
+# RAG_SIMILARITY_THRESHOLD=0.80
+
+# --- LiveKit Cloud Inference ---
+# Tous les composants (STT, LLM, TTS) passent par livekit.agents.inference
+# qui route automatiquement vers Deepgram, OpenAI et Cartesia via LiveKit Cloud.
+# Aucune clé API directe n'est requise dans .env pour ces composants.
 ```
 
 ---

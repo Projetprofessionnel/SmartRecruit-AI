@@ -19,10 +19,13 @@ services:
         condition: service_healthy
       redis:
         condition: service_healthy
+      orchestrator-api:
+        condition: service_started
     environment:
       - LIVEKIT_URL=${LIVEKIT_URL}
       - LIVEKIT_API_KEY=${LIVEKIT_API_KEY}
       - LIVEKIT_API_SECRET=${LIVEKIT_API_SECRET}
+      - ORCHESTRATOR_URL=http://orchestrator-api:8081
     networks:
       - internal
 

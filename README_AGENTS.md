@@ -298,7 +298,18 @@ POST /interview/end  (backend app/api/main.py)
 
 (parallèlement) Worker room.disconnected → _shutdown_agent()
   └─ même garde anti-double → ne relance pas si in_progress/done
+  └─ sinon : _notify_evaluate_background(candidat_id, transcription)
+       └─ HTTP POST fire-and-forget (thread daemon, timeout 10s)
+            → POST /orchestrator/evaluate-background
+            → garde anti-double côté API + asyncio.create_task(...)
 ```
+
+> **Correctif rapidité — découplage du cycle de vie LiveKit** : le worker
+> n'exécute plus l'évaluation lourde dans son propre event loop (elle était
+> tuée au teardown du job). Il notifie l'API Orchestrator par HTTP
+> (`_notify_evaluate_background`) ; l'évaluation tourne en tâche de fond dans
+> le processus API et survit au shutdown de la room. `ORCHESTRATOR_URL`
+> (défaut `http://localhost:8081` ; `http://orchestrator-api:8081` en Docker).
 
 ### Outils & configs
 - **Env** : `DEEPGRAM_API_KEY`, `GROQ_API_KEY` (ou `OPENAI_API_KEY`), `ELEVEN_API_KEY`, `LIVEKIT_URL`, `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `REDIS_URL`
@@ -405,15 +416,26 @@ Transcription LiveKit (texte)
 | `in_progress` | Évaluation en cours | `_trigger_evaluation_if_needed()` (app/api/main.py) **avant** `create_task` |
 | `done` | Rapport persisté | `evaluate_interview()` **après** le `$push` MongoDB |
 
-Les deux déclencheurs (`POST /interview/end` et shutdown worker) vérifient `decision_status == "EVALUATED"` ou `evaluation_status in ("in_progress", "done")` avant de lancer la tâche → **l'évaluation n'est jamais exécutée deux fois**, quel que soit l'ordre d'arrivée.
+Les trois déclencheurs (`POST /interview/end`, le shutdown worker via
+`POST /orchestrator/evaluate-background`, et `POST /orchestrator/evaluate-transcript`)
+vérifient `decision_status == "EVALUATED"` ou `evaluation_status in ("in_progress", "done")`
+avant de lancer la tâche → **l'évaluation n'est jamais exécutée deux fois**, quel que soit
+l'ordre d'arrivée.
+
+> **Correctif rapidité — évaluation LLM parallélisée** : dans `evaluate_interview()`,
+> les paires Q/R sont évaluées **en parallèle** avec un sémaphore `EVAL_CONCURRENCY`
+> (défaut `3`, configurable en env) au lieu d'être séquentielles. L'ordre des
+> résultats est préservé (`asyncio.gather`) et le temps total est réduit d'un
+> facteur ~3.
 
 #### Point d'entrée unique (`app/application/evaluation/runner.py`)
 - `evaluate_interaction_async(participant_identity, transcript)` → délègue à `evaluate_interview()` (backward-compatible)
 - `evaluate_interaction_background(...)` → `asyncio.create_task()` ou `BackgroundTasks.add_task()`
-- Trois chemins convergent vers ce runner :
+- Quatre chemins convergent vers ce runner :
   1. `POST /interview/end`
-  2. Worker `_shutdown_agent()` (room.disconnected)
-  3. `POST /orchestrator/evaluate-transcript`
+  2. Worker `_shutdown_agent()` (room.disconnected) → `POST /orchestrator/evaluate-background` (découplé HTTP)
+  3. `POST /orchestrator/evaluate-background` (appel direct depuis le worker ou tout client)
+  4. `POST /orchestrator/evaluate-transcript`
 
 ### Outils & configs
 - **LLM** : `build_llm()` depuis `app/infrastructure/providers/llm.py` — OpenAI `gpt-5.3-chat-latest` (même instance que l'agent vocal peut utiliser, selon environnement)

@@ -19,8 +19,10 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import json
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
@@ -109,6 +111,57 @@ def _build_recruteur_agent(chat_ctx: Any, interview_memory: Any, candidate_ctx: 
         interview_memory=interview_memory,
         candidate_ctx=candidate_ctx,
     )
+
+
+def _notify_evaluate_background(candidat_id: str, transcription: str) -> None:
+    """
+    Déclenche l'évaluation RAG Few-Shot sur l'API Orchestrator (méthode B - Corrigé).
+
+    L'évaluation est LOURDE (modèle sentence-transformers, ChromaDB, N appels
+    LLM séquentiels) : elle ne doit JAMAIS s'exécuter dans le cycle de vie de
+    la room LiveKit (entrée sortante ou shutdown). On envoie simplement la
+    transcription par HTTP (fire-and-forget) ; l'API la la traite en tâche de
+    fond, dans un processus qui survit au teardown du job LiveKit.
+    """
+    import urllib.request
+
+    orchestrator_url = os.getenv("ORCHESTRATOR_URL", "http://localhost:8081").rstrip("/")
+    url = f"{orchestrator_url}/orchestrator/evaluate-background"
+
+    payload = json.dumps({
+        "candidat_id": candidat_id,
+        "transcription": transcription,
+    }).encode("utf-8")
+
+    request = urllib.request.Request(
+        url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+
+    def _post() -> None:
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                body = response.read().decode("utf-8", errors="replace")
+                logger.info(
+                    "SHUTDOWN: Notification évaluation envoyée à l'orchestrator "
+                    "(candidat=%s, HTTP %s, réponse=%.120s)",
+                    candidat_id, response.status, body,
+                )
+        except Exception as e:
+            logger.error(
+                "SHUTDOWN: Échec notification évaluation orchestrator pour %s: %s",
+                candidat_id, str(e),
+            )
+
+    # Thread dédié : le POST est rapide (l'API répond immédiatement, l'évaluation
+    # tourne en tâche de fond côté API) et ne bloque jamais le shutdown LiveKit.
+    threading.Thread(
+        target=_post,
+        name=f"eval-notify-{candidat_id[:8]}",
+        daemon=True,
+    ).start()
 
 
 def _build_stt() -> Any:
@@ -208,6 +261,14 @@ def prewarm(proc) -> None:
 
         def _index_benchmarks_background() -> None:
             try:
+                # B. Pré-charge le modèle Transformer (all-MiniLM-L6-v2) au
+                # démarrage du worker — et non à la fermeture du job. Le modèle
+                # est réutilisé par le RAG (eval_rag_service._get_model), par
+                # build_candidate_context et par le matching.
+                from app.config.context import preload_embeddings_model
+                preload_embeddings_model()
+                logger.info("PREWARM: modèle sentence-transformers préchargé.")
+
                 from app.services.eval_rag_service import ensure_benchmarks_indexed
                 indexed = ensure_benchmarks_indexed()
                 if indexed:
@@ -581,10 +642,17 @@ async def _shutdown_agent(ctx: JobContext) -> None:
                 # l'évaluation (evaluation_status="in_progress") ou si le
                 # rapport existe déjà (EVALUATED/"done"), on ne relance pas.
                 evaluation_already_handled = False
+                candidat_oid_for_notification: Optional[str] = None
                 if candidat_id:
                     try:
                         candidat_doc = await _resolve_candidat_doc(candidat_id)
                         if candidat_doc is not None:
+                            # CORRECTIF : on retransmet l'ObjectId COMPLET du
+                            # vrai candidat (str(_id)) dans la notification
+                            # d'évaluation, et non le préfixe hex du room_name.
+                            # Le préfixe n'est fiable pour la résolution que si
+                            # la base le retrouve ; l'ObjectId l'est toujours.
+                            candidat_oid_for_notification = str(candidat_doc.get("_id") or candidat_id)
                             evaluation_already_handled = (
                                 candidat_doc.get("decision_status") == "EVALUATED"
                                 or candidat_doc.get("evaluation_status") in ("in_progress", "done")
@@ -595,12 +663,15 @@ async def _shutdown_agent(ctx: JobContext) -> None:
                             candidat_id, str(resolve_err),
                         )
 
+                # Identifiant à notifier : ObjectId complet si résolu, sinon préfixe.
+                notify_candidat_id = candidat_oid_for_notification or candidat_id
+
                 if evaluation_already_handled:
                     logger.info(
                         "SHUTDOWN: Évaluation déjà déclenchée pour %s — skip",
-                        candidat_id,
+                        notify_candidat_id,
                     )
-                elif candidat_id and getattr(mem_data, "messages", None):
+                elif notify_candidat_id and getattr(mem_data, "messages", None):
                     messages = mem_data.messages
                     transcription_text = "\n".join(
                         f"{m.get('role', '?').upper()}: {m.get('content', '')}"
@@ -608,28 +679,22 @@ async def _shutdown_agent(ctx: JobContext) -> None:
                         if m.get("content")
                     )
                     if transcription_text.strip():
-                        try:
-                            logger.info(
-                                "SHUTDOWN: Déclenchement évaluation pour %s (%d car.)",
-                                candidat_id,
-                                len(transcription_text),
-                            )
-                            from app.application.evaluation.runner import evaluate_interaction_async
-                            asyncio.create_task(
-                                evaluate_interaction_async(
-                                    participant_identity=candidat_id,
-                                    transcript=transcription_text,
-                                )
-                            )
-                            logger.info(
-                                "SHUTDOWN: Évaluation lancée pour %s",
-                                candidat_id,
-                            )
-                        except Exception as eval_err:
-                            logger.error(
-                                "SHUTDOWN: Echec déclenchement évaluation: %s",
-                                eval_err,
-                            )
+                        # DÉCOUPLAGE (correctif rapidité) : on ne lance PAS
+                        # l'évaluation lourde ici (RAG + embeddings + N appels
+                        # LLM séquentiels) car elle s'exécuterait dans le cycle
+                        # de vie de la room LiveKit et serait tuée au teardown
+                        # du job. On notifie simplement l'API Orchestrator par
+                        # HTTP (fire-and-forget, thread daemon) : l'évaluation
+                        # tourne en tâche de fond côté API et survit au worker.
+                        logger.info(
+                            "SHUTDOWN: Notification évaluation orchestrator pour %s (%d car.)",
+                            notify_candidat_id,
+                            len(transcription_text),
+                        )
+                        _notify_evaluate_background(
+                            candidat_id=notify_candidat_id,
+                            transcription=transcription_text,
+                        )
 
                 # Fermeture propre du client memoire
                 if hasattr(mem_repo, '_redis') and mem_repo._redis is not None:
@@ -657,10 +722,20 @@ async def _shutdown_agent(ctx: JobContext) -> None:
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
+    # C. Timeouts de shutdown augmentés (correctif rapidité) :
+    #   - drain_timeout          : délai accordé au worker pour terminer les
+    #     jobs en cours avant de réclamer de nouveaux jobs (défaut 15s).
+    #   - session_end_timeout    : délai accordé aux callbacks de fin de
+    #     session (shutdown) — la notification HTTP de l'évaluation doit
+    #     avoir le temps de partir vers l'orchestrator.
+    #   - shutdown_process_timeout: arrêt du processus worker.
     cli.run_app(
         WorkerOptions(
             entrypoint_fnc=entrypoint,
             prewarm_fnc=prewarm,
             agent_name="SmartRecruitAI",
+            drain_timeout=120,
+            session_end_timeout=60.0,
+            shutdown_process_timeout=90.0,
         )
     )

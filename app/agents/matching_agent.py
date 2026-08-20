@@ -4,7 +4,7 @@ Agent de matching sémantique hybride (vectoriel + skills).
 Refonte :
   - build_matching_profile(candidat_json)  → texte concentré métier pour l'embedding
   - build_job_matching_profile()           → texte concentré pour la fiche de poste
-  - calculate_matching_score()             → score hybride recalibré [0.0 – 1.0]
+  - calculate_matching_score()             → score hybride dynamique [0.0 – 1.0]
   - upsert_cv_embedding()                  → stocke le matching_text dans ChromaDB
   - match_job_description()                → interroge ChromaDB avec le profil JD
 """
@@ -31,16 +31,19 @@ logger = logging.getLogger("smartrecrut-ai-agent")
 # Constantes
 # ---------------------------------------------------------------------------
 
-# Seuils pour le recalibrage min-max du score cosinus brut
-# Ajustes pour le matching CV-JD inter-domaine (cosinus typique 0.40-0.65)
-COSINE_LOWER_BOUND = 0.15  # en dessous → 0.0 apres recalibrage
-COSINE_UPPER_BOUND = 0.65  # au dessus  → 1.0 apres recalibrage
+# NOTE — suppression du recalibrage min-max du cosinus brut.
+# L'ancien bornage (COSINE_UPPER_BOUND=0.65 → vector=1.0) saturait TOUS les
+# bons candidats (cosinus brut typique 0.40-0.65) à 1.0. Avec WEIGHT_VECTOR
+# =0.6 et un score Jaccard souvent à 0.0 (compétences non normalisées), le
+# score final retombait systématiquement sur 0.60 pour CHAQUE shortlisté :
+# 0.6 * 1.0 + 0.4 * 0.0 = 0.60. Le score vectoriel est désormais le cosinus
+# BRUT, ce qui différencie réellement les candidats.
 
-# Poids du score hybride final
-WEIGHT_VECTOR = 0.6
-WEIGHT_SKILLS = 0.4
+# Poids du score hybride final (dynamique)
+WEIGHT_VECTOR = 0.7
+WEIGHT_SKILLS = 0.3
 
-# Seuil de shortlist recalibre (score hybride vectoriel + competences)
+# Seuil de shortlist (score hybride vectoriel + compétences)
 SHORTLIST_THRESHOLD = 0.60
 
 
@@ -55,9 +58,9 @@ class MatchedCV:
     nom: Optional[str]
     email: Optional[str]
     cv_url: Optional[str]
-    score_cosinus: float          # score hybride final recalibré [0.0 – 1.0]
-    score_vectoriel: float = 0.0  # cosinus recalibré (sous-score)
-    score_skills: float = 0.0     # Jaccard skills (sous-score)
+    score_cosinus: float          # score hybride final dynamique [0.0 – 1.0]
+    score_vectoriel: float = 0.0  # cosinus brut (sous-score, jamais aplati)
+    score_skills: float = 0.0     # précision de couverture des compétences requises
 
 
 # ---------------------------------------------------------------------------
@@ -377,14 +380,20 @@ def _extract_skills_keyword_fallback(jd_text: str) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _compute_skills_jaccard(
+def _compute_skills_score(
     candidate_skills: list[str],
     required_skills: list[str],
 ) -> float:
     """
-    Calcule le score de recouvrement des compétences via l'index de Jaccard.
+    Score de recouvrement des compétences : PRÉCISION, pas Jaccard.
 
-    Jaccard = |intersection| / |union|
+    score = |compétences requises couvertes par le candidat| / |compétences requises|
+
+    Pourquoi pas le Jaccard ? |intersection| / |union| pénalise doublement un CV
+    riche en compétences HORS périmètre (le dénominateur gonfle), et retombait
+    très souvent à 0.0 — ce qui, combiné à l'ancienne saturation vectorielle,
+    produisait le score constant 0.60.
+
     Retourne un float dans [0.0, 1.0].
     """
     if not required_skills:
@@ -406,16 +415,11 @@ def _compute_skills_jaccard(
     req_set = _normalize(required_skills)
 
     intersection = cand_set & req_set
-    union = cand_set | req_set
-
-    if not union:
-        return 0.0
-
-    return len(intersection) / len(union)
+    return round(len(intersection) / max(1, len(req_set)), 4)
 
 
 # ---------------------------------------------------------------------------
-# 3. Score hybride final recalibré
+# 3. Score hybride final dynamique
 # ---------------------------------------------------------------------------
 
 
@@ -426,29 +430,31 @@ def calculate_matching_score(
     required_skills: list[str],
 ) -> float:
     """
-    Calcule le score final hybride [0.0 – 1.0].
+    Calcule le score final hybride [0.0 – 1.0] — 100% dynamique.
 
-    S_vec (recalibré) :
-      - raw_cosine est projeté de [COSINE_LOWER_BOUND, COSINE_UPPER_BOUND] → [0.0, 1.0]
-      - raw_cosine < COSINE_LOWER_BOUND → 0.0
-      - raw_cosine > COSINE_UPPER_BOUND → 1.0
-
-    S_skills :
-      - Index de Jaccard entre les compétences du candidat et celles requises.
+    S_vec   : cosinus BRUT entre les embeddings CV et JD (aucun recalibrage
+              min-max : celui-ci saturait tous les bons candidats à 1.0).
+    S_skills: précision de couverture des compétences requises
+              |intersection| / |compétences requises|.
 
     S_final = WEIGHT_VECTOR * S_vec + WEIGHT_SKILLS * S_skills
+
+    Borne de sécurité : le score est borné à [0.0, 1.0] pour rester un
+    pourcentage lisible, MAIS sans aplatir les différences entre candidats
+    (le cosinus brut et la précision skills varient naturellement).
     """
-    if raw_cosine <= COSINE_LOWER_BOUND:
-        normalized_vector = 0.0
-    elif raw_cosine >= COSINE_UPPER_BOUND:
-        normalized_vector = 1.0
-    else:
-        normalized_vector = (raw_cosine - COSINE_LOWER_BOUND) / (COSINE_UPPER_BOUND - COSINE_LOWER_BOUND)
+    try:
+        vector_score = float(raw_cosine)
+    except (TypeError, ValueError) as e:
+        logger.error("calculate_matching_score: raw_cosine invalide (%r) → 0.0 : %s", raw_cosine, e)
+        vector_score = 0.0
+    vector_score = max(0.0, min(1.0, vector_score))
 
-    skills_score = _compute_skills_jaccard(candidate_skills, required_skills)
-    final_score = WEIGHT_VECTOR * normalized_vector + WEIGHT_SKILLS * skills_score
+    skills_score = _compute_skills_score(candidate_skills, required_skills)
+    final_score = WEIGHT_VECTOR * vector_score + WEIGHT_SKILLS * skills_score
 
-    return round(float(final_score), 4)
+    # Borne de sécurité uniquement (jamais de valeur fixe)
+    return round(float(max(0.0, min(1.0, final_score))), 4)
 
 
 # ---------------------------------------------------------------------------
@@ -622,14 +628,26 @@ async def match_job_description(
             elif isinstance(stored_skills, str):
                 candidate_skills = [stored_skills]
 
-        final_score = calculate_matching_score(
-            raw_cosine=raw_cosine,
-            candidate_skills=candidate_skills,
-            required_skills=jd_skills,
-        )
+        try:
+            final_score = calculate_matching_score(
+                raw_cosine=raw_cosine,
+                candidate_skills=candidate_skills,
+                required_skills=jd_skills,
+            )
+        except Exception as e:
+            # Ne jamais laisser un échec de calcul produire un score factice :
+            # on logge l'exception réelle et on fera remonter l'erreur.
+            logger.error(
+                "match_job_description: erreur calculate_matching_score pour %s "
+                "(raw_cosine=%.4f, skills=%d) : %s",
+                chroma_id, raw_cosine, len(candidate_skills), str(e),
+            )
+            raise
 
-        normalized_vector = max(0.0, min(1.0, (raw_cosine - COSINE_LOWER_BOUND) / (COSINE_UPPER_BOUND - COSINE_LOWER_BOUND))) if COSINE_UPPER_BOUND > COSINE_LOWER_BOUND else raw_cosine
-        skills_score = _compute_skills_jaccard(candidate_skills, jd_skills)
+        # Sous-scores exposés pour le débogage / le rapport RH
+        # (cosinus BRUT, pas de recalibrage min-max)
+        vector_score = max(0.0, min(1.0, raw_cosine))
+        skills_score = _compute_skills_score(candidate_skills, jd_skills)
 
         candidat_oid_str, nom, email, cv_url = await _enrich_from_mongodb(
             chroma_id=chroma_id,
@@ -645,7 +663,7 @@ async def match_job_description(
                 email=email,
                 cv_url=cv_url,
                 score_cosinus=final_score,
-                score_vectoriel=round(normalized_vector, 4),
+                score_vectoriel=round(vector_score, 4),
                 score_skills=round(skills_score, 4),
             )
         )

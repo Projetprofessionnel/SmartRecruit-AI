@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import finMp3 from "../assets/fin.mp3";
 
 const API_BASE = "http://localhost:8081";
 
@@ -112,6 +113,8 @@ export default function LangGraphVisualizer() {
   const evalPollTimerRef = useRef(null);
   const loggedCompletedRef = useRef(new Set());
   const loggedEvaluatedRef = useRef(new Set());
+  const finSoundPlayedRef = useRef(false);
+  const finAudioRef = useRef(null);
 
   const addLog = useCallback((message, type = "info") => {
     const timestamp = new Date().toLocaleTimeString("fr-FR", {
@@ -138,6 +141,26 @@ export default function LangGraphVisualizer() {
       evalPollTimerRef.current = null;
     }
     setEvaluationActive(false);
+  }, []);
+
+  const playFinSound = useCallback(() => {
+    if (finSoundPlayedRef.current) return;
+    finSoundPlayedRef.current = true;
+
+    try {
+      if (!finAudioRef.current) {
+        finAudioRef.current = new Audio(finMp3);
+      }
+      finAudioRef.current.currentTime = 0;
+      const playPromise = finAudioRef.current.play();
+      if (playPromise !== undefined) {
+        playPromise.catch((err) => {
+          console.warn("Lecture de fin.mp3 bloquée par le navigateur:", err);
+        });
+      }
+    } catch (err) {
+      console.warn("Impossible de jouer fin.mp3:", err);
+    }
   }, []);
 
   const pollEvaluations = useCallback(async () => {
@@ -191,13 +214,16 @@ export default function LangGraphVisualizer() {
         }
       }
 
-      // Tous les entretiens sont évalués → carte "Évaluation" au vert
+      // Tous les entretiens sont évalués → carte "Évaluation" au vert.
+      // C'est AUSSI le moment précis où le dernier agent (évaluation) s'arrête
+      // et où le rapport final est généré : on joue fin.mp3.
       if (status.all_evaluated) {
         setNodeStatus((prev) => ({ ...prev, node_evaluation: "completed" }));
         addLog(
           `✅ Toutes les évaluations sont terminées (${status.evaluated_count}/${status.total_shortlisted} candidat(s))`,
           "success"
         );
+        playFinSound();
         stopEvaluationPolling();
         finishPipeline();
       } else if (status.evaluated_count > 0) {
@@ -209,7 +235,7 @@ export default function LangGraphVisualizer() {
     } catch {
       // Silencieux : le polling retentera
     }
-  }, [addLog, finishPipeline, stopEvaluationPolling]);
+  }, [addLog, finishPipeline, playFinSound, stopEvaluationPolling]);
 
   const startEvaluationPolling = useCallback(() => {
     stopEvaluationPolling();
@@ -278,10 +304,10 @@ export default function LangGraphVisualizer() {
         case "node_prepare_interview":
           if (data.status === "running") {
             setNodeStatus((prev) => ({ ...prev, node_prepare_interview: "running" }));
-            addLog(`Préparation salon pour ${data.candidat_id?.slice(0, 8) || ""}...`, "info");
+            addLog(`Préparation salon pour ${data.nom || data.candidat_id?.slice(0, 8) || ""}...`, "info");
           } else if (data.status === "completed") {
             setNodeStatus((prev) => ({ ...prev, node_prepare_interview: "completed" }));
-            addLog(`🎥 Salon prêt pour ${data.candidat_id?.slice(0, 8)}`, "success");
+            addLog(`🎥 Salon prêt pour ${data.nom || data.candidat_id?.slice(0, 8) || ""}`, "success");
             window.dispatchEvent(new CustomEvent("candidate:update", { detail: data }));
           } else if (data.status === "error") {
             addLog(`Erreur salon: ${data.error}`, "error");
@@ -332,6 +358,7 @@ export default function LangGraphVisualizer() {
     setLogs([]);
     loggedCompletedRef.current.clear();
     loggedEvaluatedRef.current.clear();
+    finSoundPlayedRef.current = false;
     setPipelineActive(true);
     addLog("Connexion au pipeline SSE...", "system");
 

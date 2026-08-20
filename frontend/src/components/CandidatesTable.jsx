@@ -118,8 +118,10 @@ export default function CandidatesTable() {
     return () => window.removeEventListener("candidate:update", onCandidateUpdate);
   }, []);
 
+  // Le rapport est désormais généré en PDF à la volée par le backend
+  // (GET /candidats/{candidat_id}/pdf-report, application/pdf).
   const handleDownloadReport = (candidatId) => {
-    window.open(`${API_BASE}/reports/download/${candidatId}`, "_blank");
+    window.open(`${API_BASE}/candidats/${candidatId}/pdf-report`, "_blank");
   };
 
   const handleOpenVideoRoom = (token, candidatId) => {

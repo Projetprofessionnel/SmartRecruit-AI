@@ -17,6 +17,7 @@ pydantic>=2.0.0
 python-multipart
 fastapi
 uvicorn
+reportlab>=4.0.0                # Génération des rapports PDF d'évaluation
 chromadb>=0.5.0          # Base de données vectorielle
 sentence-transformers>=2.2.2   # Génération des embeddings sémantiques (all-MiniLM-L6-v2)
 spacy>=3.7.0                   # Extraction d'entités (compétences, villes, technos)

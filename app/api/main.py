@@ -8,7 +8,8 @@ Fonctionnalités :
   - POST /orchestrator/interrupt → Arrêt d'urgence du pipeline
   - POST /orchestrator/run-pipeline → Pipeline complet classique (mono-CV)
   - POST /orchestrator/evaluate-transcript → Évaluation NLP/ML
-  - GET /reports/download/{candidat_id} → Téléchargement rapport RH
+  - GET /reports/download/{candidat_id} → Téléchargement rapport RH (JSON)
+  - GET /candidats/{candidat_id}/pdf-report → Rapport d'évaluation PDF téléchargeable
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from typing import Any, AsyncGenerator, Awaitable, Dict, List, Optional, Set, ca
 
 from fastapi import APIRouter, FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 from app.orchestration.graph import (
@@ -112,6 +113,11 @@ class EvaluateTranscriptResponse(BaseModel):
     evaluation_scores: Optional[Dict[str, float]] = None
     decision_status: str = ""
     error: Optional[str] = None
+
+
+class EvaluateBackgroundRequest(BaseModel):
+    candidat_id: str
+    transcription: str = ""
 
 
 class SystemStatusResponse(BaseModel):
@@ -236,6 +242,33 @@ async def lifespan(application: FastAPI):
             )
     except Exception as e:
         logger.error("Échec indexation benchmarks au démarrage: %s", str(e)[:200])
+
+    # ── Nettoyage des évaluations ORPHELINES (CORRECTIF anti-blocage) ──
+    # L'ancienne logique marquait evaluation_status="in_progress" AVANT de
+    # créer la tâche d'évaluation ; si la tâche se suicidait (garde fatale
+    # corrigée dans evaluation_agent.py), le statut restait "in_progress"
+    # À VIE et empêchait tout redéclenchement (→ pipeline jamais terminé).
+    # On purge ces états orphelins au démarrage : un candidat bloqué peut
+    # ainsi être ré-évalué normalement après redémarrage.
+    try:
+        db = get_database()
+        purge = await db.candidats.update_many(
+            {"evaluation_status": "in_progress"},
+            {"$unset": {"evaluation_status": ""}},
+        )
+        if purge.modified_count > 0:
+            logger.warning(
+                "Nettoyage au démarrage : %d candidat(s) avaient evaluation_status "
+                "bloqué 'in_progress' (orphelins) — statut purgé, ré-évaluation possible.",
+                purge.modified_count,
+            )
+        else:
+            logger.debug("Aucune évaluation orpheline 'in_progress' à purger.")
+    except Exception as purge_err:
+        logger.warning(
+            "Nettoyage des évaluations orphelines impossible (non bloquant) : %s",
+            str(purge_err)[:200],
+        )
 
     yield
     await close_db()
@@ -566,7 +599,7 @@ async def run_pipeline_stream():
             if _pipeline_interrupted:
                 return
 
-            yield f"event: node_prepare_interview\ndata: {json.dumps({'status': 'running', 'candidat_id': m.candidat_id})}\n\n"
+            yield f"event: node_prepare_interview\ndata: {json.dumps({'status': 'running', 'candidat_id': m.candidat_id, 'nom': m.nom or ''})}\n\n"
 
             try:
                 state_for_interview: RecruitmentState = {
@@ -580,7 +613,7 @@ async def run_pipeline_stream():
 
                 state_ready = cast(Dict[str, Any], await node_prepare_interview(state_for_interview))
 
-                yield f"event: node_prepare_interview\ndata: {json.dumps({'status': 'completed', 'candidat_id': m.candidat_id, 'room_name': state_ready.get('room_name'), 'livekit_token': state_ready.get('livekit_token'), 'interview_token': state_ready.get('livekit_token') or ''})}\n\n"
+                yield f"event: node_prepare_interview\ndata: {json.dumps({'status': 'completed', 'candidat_id': m.candidat_id, 'nom': m.nom or '', 'room_name': state_ready.get('room_name'), 'livekit_token': state_ready.get('livekit_token'), 'interview_token': state_ready.get('livekit_token') or ''})}\n\n"
 
             except Exception as e:
                 logger.exception("Erreur préparation interview pour %s", m.candidat_id)
@@ -761,6 +794,76 @@ async def evaluate_transcript_endpoint(body: EvaluateTranscriptRequest) -> Evalu
 
 
 # =====================================================================
+#  POST /orchestrator/evaluate-background
+# =====================================================================
+
+@app.post("/orchestrator/evaluate-background")
+async def evaluate_background(body: EvaluateBackgroundRequest) -> dict[str, Any]:
+    """
+    Déclenche l'évaluation RAG Few-Shot en ARRIÈRE-PLAN dans le processus API.
+
+    C'est le point d'entrée utilisé par le shutdown du worker LiveKit
+    (au lieu d'exécuter l'évaluation lourde dans le cycle de vie de la room) :
+    - Le worker envoie {candidat_id, transcription} par HTTP (fire-and-forget).
+    - L'API marque evaluation_status="in_progress" (garde anti-double),
+    - puis lance evaluate_interaction_async via asyncio.create_task et
+      répond immédiatement (l'évaluation survit au teardown de la room LiveKit).
+
+    Garde anti-double partagée (worker + /interview/end + ce endpoint) :
+    - decision_status == "EVALUATED"
+    - evaluation_status in ("in_progress", "done")
+    """
+    if not body.candidat_id:
+        raise HTTPException(status_code=400, detail="candidat_id is required.")
+    if not body.transcription or not body.transcription.strip():
+        logger.warning(
+            "evaluate-background: transcription vide pour %s — skip",
+            body.candidat_id,
+        )
+        return {"success": False, "message": "Transcription vide."}
+
+    # Garde anti-double : si une évaluation est déjà faite/en cours, on sort.
+    try:
+        from app.agents.evaluation_agent import resolve_candidat_doc
+        doc = await resolve_candidat_doc(body.candidat_id)
+        already_done = doc is not None and (
+            doc.get("decision_status") == "EVALUATED"
+            or doc.get("evaluation_status") == "done"
+        )
+        if already_done:
+            logger.info(
+                "evaluate-background: déjà traité pour %s — skip",
+                body.candidat_id,
+            )
+            return {"success": False, "message": "Déjà évalué."}
+    except Exception as guard_err:
+        logger.warning(
+            "evaluate-background: garde anti-double échouée (non bloquant): %s",
+            guard_err,
+        )
+
+    # Aucun marquage "in_progress" ici : l'anti-double exécution est porté
+    # par un verrou asyncio par candidat DANS evaluate_interview() (voir
+    # app/agents/evaluation_agent.py). Un marquage précoce posé avant
+    # create_task faisait que la PREMIÈRE chose que faisait la tâche était
+    # de relire ce statut et de se suicider (return None) — l'évaluation ne
+    # s'exécutait jamais et le statut restait bloqué "in_progress" à vie.
+    from app.application.evaluation.runner import evaluate_interaction_async
+    asyncio.create_task(
+        evaluate_interaction_async(
+            participant_identity=body.candidat_id,
+            transcript=body.transcription,
+        )
+    )
+    logger.info(
+        "evaluate-background: évaluation lancée pour %s (%d car.)",
+        body.candidat_id,
+        len(body.transcription),
+    )
+    return {"success": True, "message": "Évaluation déclenchée en arrière-plan."}
+
+
+# =====================================================================
 #  GET /reports/download/{candidat_id}
 # =====================================================================
 
@@ -823,28 +926,17 @@ def _build_evaluations_detail_from_transcript(
     return detail
 
 
-@app.get("/reports/download/{candidat_id}")
-async def download_report(candidat_id: str):
-    from fastapi.responses import JSONResponse
+def _build_report_payload(doc: dict[str, Any]) -> dict[str, Any]:
+    """
+    Construit le payload complet du rapport RH d'un candidat.
 
-    db = get_database()
-    from bson import ObjectId
-
-    doc = None
-    try:
-        if ObjectId.is_valid(candidat_id):
-            doc = await db.candidats.find_one({"_id": ObjectId(candidat_id)})
-    except Exception:
-        pass
-
-    if doc is None:
-        doc = await db.candidats.find_one({"email": candidat_id})
-    if doc is None:
-        doc = await db.candidats.find_one({"uuid": candidat_id})
-    if doc is None:
-        raise HTTPException(status_code=404, detail="Candidat non trouvé.")
-
-    evaluations = doc.get("evaluations", [])
+    Extrait la dernière évaluation du tableau `evaluations`, reconstruit le
+    détail question par question si l'évaluation est ancienne (rétrocompat),
+    et masque les identifiants techniques rattachés aux candidats fantômes.
+    Utilisé par GET /reports/download (JSON) et
+    GET /candidats/{candidat_id}/pdf-report (PDF).
+    """
+    evaluations = doc.get("evaluations", []) or []
     last_evaluation = evaluations[-1] if evaluations else {}
 
     # Les justificatifs de décision sont générés par le LLM de synthèse
@@ -863,11 +955,22 @@ async def download_report(candidat_id: str):
             doc.get("nom", "Inconnu"),
         )
 
-    report = {
+    # ── Nettoyage des identifiants techniques (candidats fantômes) ──
+    # Avant le correctif de résolution par préfixe uuid, certaines évaluations
+    # étaient rattachées à des documents créés à la volée avec nom=email=id hex
+    # (ex. "6a8611db2b2c"). On n'affiche jamais ces identifiants techniques
+    # dans le rapport RH : on les remplace par des valeurs neutres.
+    import re as _re
+    _raw_nom = doc.get("nom", "Inconnu") or "Inconnu"
+    _raw_email = doc.get("email", "") or ""
+    _is_hex_nom = bool(_re.fullmatch(r"[0-9a-fA-F]{6,}", _raw_nom))
+    _is_hex_email = bool(_re.fullmatch(r"[0-9a-fA-F]{6,}", _raw_email))
+
+    return {
         "candidat_id": str(doc["_id"]),
-        "nom": doc.get("nom", "Inconnu"),
-        "email": doc.get("email", ""),
-        "competences": doc.get("competences", []),
+        "nom": "Candidat inconnu" if _is_hex_nom else _raw_nom,
+        "email": "" if _is_hex_email else _raw_email,
+        "competences": doc.get("competences") or [],
         "decision_status": doc.get("decision_status", "N/A"),
         "matching_score": doc.get("matching_score", 0.0),
         "livekit_room": doc.get("livekit_room"),
@@ -894,12 +997,85 @@ async def download_report(candidat_id: str):
         "generated_at": datetime.utcnow().isoformat(),
     }
 
+
+@app.get("/reports/download/{candidat_id}")
+async def download_report(candidat_id: str):
+    from fastapi.responses import JSONResponse
+
+    db = get_database()
+    from bson import ObjectId
+
+    doc = None
+    try:
+        if ObjectId.is_valid(candidat_id):
+            doc = await db.candidats.find_one({"_id": ObjectId(candidat_id)})
+    except Exception:
+        pass
+
+    if doc is None:
+        doc = await db.candidats.find_one({"email": candidat_id})
+    if doc is None:
+        doc = await db.candidats.find_one({"uuid": candidat_id})
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Candidat non trouvé.")
+
+    report = _build_report_payload(doc)
+
     return JSONResponse(
         content=report,
         media_type="application/json",
         headers={
             "Content-Disposition": f'attachment; filename="rapport_{candidat_id[:12]}.json"',
         },
+    )
+
+
+# =====================================================================
+#  GET /candidats/{candidat_id}/pdf-report — rapport PDF téléchargeable
+# =====================================================================
+
+@app.get("/candidats/{candidat_id}/pdf-report")
+async def download_pdf_report(candidat_id: str):
+    """
+    Génère à la volée le rapport PDF d'évaluation d'un candidat.
+
+    Résout le document candidat (ObjectId, uuid ou email), reconstruit le
+    payload complet du rapport RH (réutilise _build_report_payload), puis
+    renvoie un fichier PDF téléchargeable (application/pdf).
+
+    Erreurs :
+      404 — candidat introuvable
+      400 — aucune évaluation disponible (l'entretien n'est pas terminé)
+      500 — échec de génération du PDF
+    """
+    from app.agents.evaluation_agent import resolve_candidat_doc
+
+    doc = await resolve_candidat_doc(candidat_id)
+    if doc is None:
+        raise HTTPException(status_code=404, detail="Candidat introuvable")
+
+    if not (doc.get("evaluations") or []):
+        raise HTTPException(
+            status_code=400,
+            detail="L'évaluation n'est pas encore complétée",
+        )
+
+    try:
+        report_json = _build_report_payload(doc)
+        from app.utils.pdf_generator import generate_candidate_pdf_report
+        pdf_bytes = generate_candidate_pdf_report(report_json)
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.exception("Échec génération PDF pour %s", candidat_id)
+        raise HTTPException(status_code=500, detail=f"Impossible de générer le PDF : {str(e)}")
+
+    filename = f"Rapport_Evaluation_{report_json.get('nom', 'Candidat')}.pdf".replace(" ", "_")
+
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -1077,14 +1253,18 @@ async def _trigger_evaluation_if_needed(
     if doc is not None:
         already_done = (
             doc.get("decision_status") == "EVALUATED"
-            or doc.get("evaluation_status") in ("in_progress", "done")
+            or doc.get("evaluation_status") == "done"
         )
 
     if already_done:
-        logger.info("Évaluation déjà faite/en cours pour %s — skip", participant_identity)
+        logger.info("Évaluation déjà faite pour %s — skip", participant_identity)
         return False
 
     try:
+        # Aucun marquage "in_progress" ici non plus : l'anti-double exécution
+        # est porté par le verrou asyncio par candidat dans evaluate_interview().
+        # Un statut posé avant create_task faisait que la tâche relisait ce
+        # statut et se suicidait sans évaluer (blocage permanent).
         from app.application.evaluation.runner import evaluate_interaction_async
         asyncio.create_task(
             evaluate_interaction_async(
@@ -1092,22 +1272,6 @@ async def _trigger_evaluation_if_needed(
                 transcript=transcription,
             )
         )
-        # Marque l'évaluation comme en cours pour éviter un double
-        # déclenchement concurrent (ex: worker disconnected + /interview/end).
-        try:
-            db = get_database()
-            from bson import ObjectId
-            update_filter: dict[str, Any] = {}
-            if ObjectId.is_valid(participant_identity):
-                update_filter = {"_id": ObjectId(participant_identity)}
-            else:
-                update_filter = {"email": participant_identity}
-            await db.candidats.update_one(
-                update_filter,
-                {"$set": {"evaluation_status": "in_progress"}},
-            )
-        except Exception as mark_err:
-            logger.warning("Impossible de marquer evaluation_status=in_progress: %s", mark_err)
 
         logger.info("Évaluation déclenchée en arrière-plan pour %s", participant_identity)
         return True
@@ -1148,17 +1312,22 @@ async def end_interview(body: InterviewEndRequest):
                         candidat_oid, len(transcription),
                     )
 
-            # 2) Déclenchement de l'évaluation (garde anti-double incluse)
+            # 2) Statut final : l'entretien est bien terminé — marqué AVANT le
+            #    déclenchement de l'évaluation. Le frontend (terminal + table)
+            #    surveille justement INTERVIEW_COMPLETED pour afficher
+            #    "Entretien terminé — évaluation en cours..." : sans cet ordre,
+            #    l'évaluation pouvait se terminer AVANT que le statut ne soit
+            #    posé, et le log n'apparaissait jamais.
+            await db.candidats.update_one(
+                {"_id": candidat_oid},
+                {"$set": {"decision_status": "INTERVIEW_COMPLETED"}},
+            )
+
+            # 3) Déclenchement de l'évaluation (anti-double par verrou candidat)
             evaluation_triggered = await _trigger_evaluation_if_needed(
                 participant_identity=str(candidat_oid),
                 transcription=transcription,
                 doc=doc,
-            )
-
-            # 3) Statut final : l'entretien est bien terminé
-            await db.candidats.update_one(
-                {"_id": candidat_oid},
-                {"$set": {"decision_status": "INTERVIEW_COMPLETED"}},
             )
         else:
             # Fallback : aucun candidat résolu → update par ObjectId si valide

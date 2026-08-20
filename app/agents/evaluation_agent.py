@@ -18,8 +18,10 @@ Flux appelant :
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import os
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -48,6 +50,38 @@ RAG_TOP_K: int = TOP_K
 
 
 # ---------------------------------------------------------------------------
+# Garde de déclenchement unique (anti-double exécution)
+# ---------------------------------------------------------------------------
+
+# L'évaluation peut être déclenchée depuis 3 chemins :
+#   - POST /interview/end
+#   - POST /evaluate-background (shutdown du worker LiveKit)
+#   - POST /orchestrator/evaluate-transcript (node_evaluation)
+# Plusieurs déclenchements quasi-simultanés pour le même candidat créeraient
+# plusieurs tâches d'évaluation concurrentes. Un verrou asyncio PAR CANDIDAT,
+# détenu pendant TOUTE la durée de l'évaluation, garantit qu'une seule tâche
+# évalue un même candidat : la seconde attend la fin de la première, relit la
+# base (désormais "done"/EVALUATED) et sort immédiatement.
+_eval_task_locks: dict[str, asyncio.Lock] = {}
+
+
+def _get_candidate_eval_lock(identity: str) -> asyncio.Lock:
+    """
+    Retourne (et crée au besoin) le verrou asyncio de l'identité candidat.
+
+    Clé = identité normalisée (ObjectId complet transmis par les déclencheurs).
+    Aucune attente entre .get et .set : sans danger sur une boucle d'événements
+    unique (GIL + pas d'await intercalé).
+    """
+    key = (identity or "").strip()
+    lock = _eval_task_locks.get(key)
+    if lock is None:
+        lock = asyncio.Lock()
+        _eval_task_locks[key] = lock
+    return lock
+
+
+# ---------------------------------------------------------------------------
 # Résolution du candidat
 # ---------------------------------------------------------------------------
 
@@ -71,13 +105,33 @@ async def resolve_candidat_doc(identity: str) -> Optional[dict[str, Any]]:
 
     identity = identity.strip()
 
+    # 0) livekit_room — le plus fiable : le document candidat shortlisté est
+    #    marqué `livekit_room: "recrut-XXXX-interview"` par
+    #    node_prepare_interview. Si on reçoit le room_name complet (ou un
+    #    identifiant qui n'est ni ObjectId ni uuid — ex. préfixe d'un id
+    #    ChromaDB d'une exécution antérieure), cette résolution exacte
+    #    retrouve le vrai document sans heuristique.
+    if identity.startswith("recrut-") and identity.endswith("-interview"):
+        doc = await db.candidats.find_one({"livekit_room": identity})
+        if doc is not None:
+            return doc
+
+    # 0b) livekit_room par préfixe — le worker peut envoyer juste le préfixe
+    #     extrait du room_name (ex. "6a8621d24a2c") ; on le convertit en
+    #     room_name complet et on cherche le document marqué.
+    if len(identity) >= 6 and all(c in "0123456789abcdefABCDEF" for c in identity):
+        room_candidate = f"recrut-{identity}-interview"
+        doc = await db.candidats.find_one({"livekit_room": room_candidate})
+        if doc is not None:
+            return doc
+
     # 1) ObjectId
     if ObjectId.is_valid(identity):
         doc = await db.candidats.find_one({"_id": ObjectId(identity)})
         if doc is not None:
             return doc
 
-    # 2) Préfixe ObjectId — le room_name LiveKit tronque l'ObjectId à 12 chars
+     # 2) Préfixe ObjectId — le room_name LiveKit tronque l'ObjectId à 12 chars
     #    (format recrut-XXXX-interview). On cherche par préfixe hex.
     hex_chars = set("0123456789abcdefABCDEF")
     if len(identity) >= 6 and all(c in hex_chars for c in identity):
@@ -98,6 +152,35 @@ async def resolve_candidat_doc(identity: str) -> Optional[dict[str, Any]]:
                 return docs[0]
         except Exception as e:
             logger.debug("Recherche par préfixe ObjectId échouée pour %s: %s", identity, str(e))
+
+    # 2b) Préfixe uuid — le room_name peut aussi être construit depuis un
+    #     uuid ChromaDB (le candidat_id des MatchedCV est parfois l'uuid, pas
+    #     l'ObjectId Mongo). Sans cette résolution, l'évaluation ne retrouvait
+    #     pas le vrai candidat et créait un candidat FANTÔME (nom=email=préfixe).
+    #
+    #     NB : les uuid sont stockés AVEC tirets ("550e8400-e29b-41d4-...")
+    #     alors que _make_room_name supprime les tirets puis tronque à 12 hex.
+    #     On matche donc les 12 premiers hexaires en acceptant un tiret après
+    #     le 8e caractère.
+    if len(identity) >= 12 and all(c in hex_chars for c in identity):
+        try:
+            import re
+            prefix_8 = identity[:8]
+            prefix_12 = identity[8:12]
+            uuid_pattern = f"^{re.escape(prefix_8)}\\-?{re.escape(prefix_12)}"
+            cursor = db.candidats.find(
+                {
+                    "uuid": {
+                        "$regex": uuid_pattern,
+                        "$options": "i",
+                    }
+                }
+            ).limit(1)
+            docs = [d async for d in cursor]
+            if docs:
+                return docs[0]
+        except Exception as e:
+            logger.debug("Recherche par préfixe uuid échouée pour %s: %s", identity, str(e))
 
     # 3) uuid
     doc = await db.candidats.find_one({"uuid": identity})
@@ -480,7 +563,7 @@ async def _evaluate_single_qa(
     )
 
     try:
-        # Appel LLM Gemini 3.1 Pro Preview (RAG Few-Shot)
+        # Appel LLM Gemini 3.6 Flash (RAG Few-Shot)
         llm = build_evaluation_llm()
         raw_text = await llm.generate(
             system_prompt=SYSTEM_PROMPT,
@@ -596,7 +679,7 @@ async def _generate_synthese(
     }
 
     try:
-        # Appel LLM Gemini 3.1 Pro Preview (synthèse globale)
+        # Appel LLM Gemini 3.6 Flash (synthèse globale)
         llm = build_evaluation_llm()
         raw_text = await llm.generate(
             system_prompt=SYNTHESE_PROMPT,
@@ -644,6 +727,58 @@ async def evaluate_interview(
     Returns:
         L'ID de l'évaluation créée, ou None si échec.
     """
+    # ── 0) Verrou candidat (anti-double exécution) ───────────────
+    # L'évaluation peut être déclenchée depuis 3 chemins : POST /interview/end,
+    # POST /evaluate-background (shutdown du worker) et POST /evaluate-transcript.
+    # Un verrou asyncio PAR CANDIDAT, détenu pendant TOUTE la durée de
+    # l'évaluation, garantit qu'une seule tâche évalue le candidat : la seconde
+    # attend la fin de la première, relit la base (désormais "done"/EVALUATED)
+    # et sort immédiatement.
+    #
+    # Ce verrou REMPLACE l'ancienne garde qui lisait `evaluation_status`
+    # == "in_progress" : les déclencheurs marquaient ce statut AVANT de créer
+    # la tâche asynchrone, donc la PREMIÈRE chose que faisait evaluate_interview
+    # était de se suicider (return None) sans jamais évaluer. L'évaluation
+    # restait bloquée "in_progress" pour toujours → le pipeline ne s'arrêtait
+    # jamais ("⏳ évaluation en cours..." à l'infini).
+    lock = _get_candidate_eval_lock(participant_identity)
+    async with lock:
+        return await _evaluate_interview_locked(
+            transcript=transcript,
+            participant_identity=participant_identity,
+        )
+
+
+async def _evaluate_interview_locked(
+    *,
+    transcript: str,
+    participant_identity: str,
+) -> Optional[str]:
+    """
+    Corps de l'évaluation (exécuté sous le verrou candidat).
+
+    Garde de ré-exécution : ne vérifie que les états TERMINAUX
+    (`decision_status == "EVALUATED"` ou `evaluation_status == "done"`)
+    pour éviter de re-évaluer un candidat déjà évalué lors d'une exécution
+    antérieure. La concurrence entre déclenchements simultanés est gérée
+    par le verrou (étape 0 de evaluate_interview), PAS par un statut
+    "in_progress" posé avant la tâche.
+    """
+    try:
+        guard_doc = await resolve_candidat_doc(participant_identity)
+        if guard_doc is not None:
+            guard_status = guard_doc.get("evaluation_status")
+            guard_decision = guard_doc.get("decision_status")
+            if guard_decision == "EVALUATED" or guard_status == "done":
+                logger.info(
+                    "evaluate_interview: déjà évalué pour %s "
+                    "(decision_status=%s, evaluation_status=%s) — skip",
+                    participant_identity, guard_decision, guard_status,
+                )
+                return None
+    except Exception as guard_err:
+        logger.debug("Garde de ré-exécution échouée (non bloquant): %s", guard_err)
+
     # ── 1) Indexation des benchmarks ──────────────────────────────
     # Retry forcé (CORRECTIF AUDIT) : si l'indexation a échoué au prewarm ou
     # au premier appel, on réessaie avec une purge/re-création de la collection
@@ -692,21 +827,37 @@ async def evaluate_interview(
     logger.info("Évaluation RAG Few-Shot : %d paires Q/R à traiter.", len(qa_pairs))
 
     # ── 3) Évaluation de chaque question ──────────────────────────
-    evaluations: list[QuestionEvaluation] = []
-    for i, qa in enumerate(qa_pairs):
-        logger.info(
-            "Évaluation question %d/%d : %.60s...",
-            i + 1, len(qa_pairs), qa["question"],
-        )
-        eval_result = await _evaluate_single_qa(
-            question=qa["question"],
-            reponse=qa["reponse"],
-        )
-        evaluations.append(eval_result)
+    # PARALLÉLISATION (correctif rapidité) : chaque évaluation coûte un
+    # appel LLM (plusieurs secondes). Évaluer les questions SÉQUENTIELLEMENT
+    # faisait durer l'évaluation N × latence LLM. On lance désormais les
+    # évaluations en parallèle avec un sémaphore (EVAL_CONCURRENCY, défaut 3)
+    # pour limiter la charge côté Gemini (rate limits) tout en réduisant le
+    # temps total d'un facteur ~3. L'ordre des résultats est préservé.
+    eval_concurrency = int(os.getenv("EVAL_CONCURRENCY", "3"))
+    semaphore = asyncio.Semaphore(max(1, eval_concurrency))
 
+    async def _evaluate_single_qa_bounded(qa: dict[str, str]) -> QuestionEvaluation:
+        async with semaphore:
+            return await _evaluate_single_qa(
+                question=qa["question"],
+                reponse=qa["reponse"],
+            )
+
+    logger.info(
+        "Évaluation de %d paires Q/R en parallèle (concurrency=%d)...",
+        len(qa_pairs), eval_concurrency,
+    )
+    evaluations = list(
+        await asyncio.gather(
+            *[_evaluate_single_qa_bounded(qa) for qa in qa_pairs]
+        )
+    )
+
+    for i, eval_result in enumerate(evaluations):
         if eval_result.is_evaluated():
             logger.info(
-                "  → Scores : p=%.1f c=%.1f co=%.1f mt=%.1f ss=%.1f a=%.1f | moyenne=%.1f",
+                "  → Question %d/%d scores : p=%.1f c=%.1f co=%.1f mt=%.1f ss=%.1f a=%.1f | moyenne=%.1f",
+                i + 1, len(qa_pairs),
                 eval_result.score_pertinence,
                 eval_result.score_clarte,
                 eval_result.score_coherence,
@@ -717,7 +868,8 @@ async def evaluate_interview(
             )
         else:
             logger.warning(
-                "  → Question non évaluée (erreur LLM : %.80s)",
+                "  → Question %d/%d non évaluée (erreur LLM : %.80s)",
+                i + 1, len(qa_pairs),
                 eval_result.evaluation_error or "scores absents",
             )
 
@@ -823,9 +975,29 @@ async def evaluate_interview(
                 report.moyenne_generale,
             )
         else:
-            # Fallback : candidat inconnu → on crée un document via l'email
-            candidat_email = participant_identity.strip()
-            candidat_nom = participant_identity.strip()
+            # Fallback : candidat inconnu → on ne crée PAS de candidat fantôme.
+            # Auparavant, ce chemin créait un document avec nom=email=identity
+            # (ex. "6a8611db2b2c" — un id technique) et le rapport se retrouvait
+            # rattaché à un faux candidat sans nom/email/compétences.
+            #
+            # Si identity ressemble à un identifiant technique (hex pur, pas un
+            # email) → l'évaluation n'a pas pu être rattachée : on l'abandonne
+            # au lieu de polluer la base.
+            import re as _re
+            identity_clean = participant_identity.strip()
+            is_hex_like = bool(_re.fullmatch(r"[0-9a-fA-F]{6,}", identity_clean))
+            is_email_like = "@" in identity_clean
+            if is_hex_like and not is_email_like:
+                logger.error(
+                    "Évaluation abandonnée : identity %r irrésolvable (hex-like, "
+                    "pas un email) — aucun candidat fantôme créé.",
+                    identity_clean,
+                )
+                return None
+
+            # Uniquement pour un email valide : candidat créé à la volée
+            candidat_email = identity_clean
+            candidat_nom = identity_clean
 
             await db.candidats.update_one(
                 {"email": candidat_email},
