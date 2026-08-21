@@ -2,14 +2,14 @@
 Agent Recruteur LiveKit — personnalité "Professeur Penpen".
 
 Ce module définit :
-- Le prompt système de base (identité, ton, structure)
-- La fonction `make_system_prompt()` qui construit le prompt final enrichi
-  (RAG long contexte + contexte dynamique candidat + historique Redis)
-- La classe `RecruteurAgent` (wrapper LiveKit Agent)
+- Le prompt système de base (identité, ton, structure) ;
+- ``make_system_prompt()`` qui construit le prompt final enrichi
+  (RAG long contexte + contexte dynamique candidat + historique Redis) ;
+- La classe ``RecruteurAgent`` (wrapper LiveKit Agent).
 
-Le contexte dynamique candidat (CandidateDynamicContext) est fusionné
-avec le RAG statique (CV + fiche de poste) pour produire un system prompt
-complet et personnalisé.
+Le contexte dynamique candidat (CandidateDynamicContext) est fusionné avec
+le RAG statique (CV + fiche de poste) pour produire un system prompt complet
+et personnalisé.
 """
 
 from __future__ import annotations
@@ -20,10 +20,9 @@ from typing import Optional
 from livekit.agents import Agent
 
 from app.application.agent.memory import InterviewMemoryData
-from app.infrastructure.providers.context import InterviewContext
 from app.config.context import CandidateDynamicContext
+from app.infrastructure.providers.context import InterviewContext
 
-# ---------------- PROMPT SYSTEM DE BASE ----------------
 logger = logging.getLogger("smartrecrut-ai-agent")
 
 BASE_RECRUTEUR_SYSTEM_PROMPT = (
@@ -63,7 +62,7 @@ def _format_history_messages(messages: list[dict] | None) -> str:
     """
     Convertit l'historique textuel (messages) en un bloc lisible pour le LLM.
 
-    Format attendu (messages) : liste de dicts avec clés role/content.
+    Format attendu : liste de dicts avec les clés role/content.
     """
     if not messages:
         return ""
@@ -92,30 +91,21 @@ def make_system_prompt(
     """
     Construit le system prompt complet en fusionnant :
 
-    1. Le prompt de base (identité Professeur Penpen, structure)
-    2. Le RAG statique : CV + fiche de poste (depuis data/)
-    3. Le contexte dynamique candidat : nom, score matching, compétences,
-       points clés à vérifier (depuis MongoDB + ChromaDB)
-    4. L'historique d'entretien (depuis Redis), si disponible
+    1. Le prompt de base (identité Professeur Penpen, structure).
+    2. Le RAG statique : CV + fiche de poste (depuis data/).
+    3. Le contexte dynamique candidat : nom, score, compétences, points clés
+       (depuis MongoDB + ChromaDB).
+    4. L'historique d'entretien (depuis Redis), si disponible.
 
-    Ordre de priorité pour les informations candidat :
-    - Si `candidate_ctx` est fourni → il prime (contexte dynamique enrichi)
-    - Sinon → fallback sur le RAG statique (CV brut + JD)
-
-    Contrainte : ne pas dépasser ~4000 tokens dans le prompt système.
+    Ordre de priorité des informations candidat : ``candidate_ctx`` prime,
+    sinon fallback sur le RAG statique (CV brut + JD).
     """
-    # ------------------------------------------------------------------
-    # 1) Prompt de base (toujours présent)
-    # ------------------------------------------------------------------
     sections: list[str] = [BASE_RECRUTEUR_SYSTEM_PROMPT]
 
-    # Extraits du contexte RAG (utilisés par les sections 2, 3 et 4)
     cv = (chat_ctx.cv_text or "").strip() if chat_ctx is not None else ""
     jd = (chat_ctx.job_description_text or "").strip() if chat_ctx is not None else ""
 
-    # ------------------------------------------------------------------
-    # 2) Contexte dynamique candidat (prioritaire, si disponible)
-    # ------------------------------------------------------------------
+    # 2) Contexte dynamique candidat (prioritaire, si disponible).
     if candidate_ctx is not None:
         dynamic_block = candidate_ctx.system_prompt_enrichi
         if dynamic_block:
@@ -124,15 +114,11 @@ def make_system_prompt(
                 + dynamic_block
             )
 
-            # Ajoute les points clés formatés pour le LLM
             points_verification = _build_verification_points(candidate_ctx, jd)
             if points_verification:
                 sections.append(points_verification)
 
-    # ------------------------------------------------------------------
-    # 3) RAG statique (CV brut + fiche de poste) — toujours injecté
-    #    même si le contexte dynamique existe, car il apporte le détail
-    # ------------------------------------------------------------------
+    # 3) RAG statique (CV brut + fiche de poste) — toujours injecté pour le détail.
     rag_blocks: list[str] = []
     if cv:
         rag_blocks.append("=== CONTENU CV CANDIDAT ===\n" + cv)
@@ -145,16 +131,12 @@ def make_system_prompt(
             + "\n\n".join(rag_blocks)
         )
 
-    # ------------------------------------------------------------------
-    # 4) Consignes tirées de la fiche de poste (empêche les questions inventées)
-    # ------------------------------------------------------------------
+    # 4) Consignes tirées de la fiche de poste (empêche les questions inventées).
     jd_instructions = _build_jd_instructions(jd)
     if jd_instructions:
         sections.append(jd_instructions)
 
-    # ------------------------------------------------------------------
-    # 5) Historique d'entretien (Redis)
-    # ------------------------------------------------------------------
+    # 5) Historique d'entretien (Redis).
     if interview_memory is not None and getattr(interview_memory, "messages", None):
         formatted = _format_history_messages(interview_memory.messages)
         if formatted:
@@ -170,15 +152,11 @@ def make_system_prompt(
 
 def _build_jd_instructions(job_description: str) -> str:
     """
-    Génère un bloc d'instructions qui ancre les questions de l'entretien
-    dans le contenu RÉEL de la fiche de poste.
+    Génère un bloc d'instructions ancrant les questions de l'entretien dans
+    le contenu RÉEL de la fiche de poste.
 
-    Extrait les compétences/technologies requises par le poste
-    (via matching_agent._extract_skills_from_jd_text) et impose au LLM
-    de construire TOUTES ses questions à partir de cette liste — jamais
-    à partir d'une compétence qui n'apparaît pas dans la fiche.
-
-    Retourne "" si la fiche de poste est vide ou inexploitable.
+    Les compétences requises sont extraites via matching_agent ; toutes les
+    questions doivent en découler. Retourne ``""`` si la fiche est vide.
     """
     jd_text = (job_description or "").strip()
     if not jd_text:
@@ -186,8 +164,8 @@ def _build_jd_instructions(job_description: str) -> str:
 
     required_skills: list[str] = []
     try:
-        from app.agents.matching_agent import _extract_skills_from_jd_text
-        required_skills = _extract_skills_from_jd_text(jd_text) or []
+        from app.agents.matching_agent import extract_skills_from_jd_text
+        required_skills = extract_skills_from_jd_text(jd_text) or []
     except Exception as e:
         logger.warning("Extraction compétences JD impossible: %s", str(e))
 
@@ -220,18 +198,13 @@ def _build_verification_points(
     job_description: str = "",
 ) -> str:
     """
-    Construit un bloc d'instructions pour le LLM listant les points
-    spécifiques à vérifier pendant l'entretien.
-
-    Basé sur :
-    - Le score de matching (niveau d'adéquation)
-    - Les compétences détectées
-    - La fiche de poste (via les mots-clés extraits)
+    Construit un bloc d'instructions listant les points spécifiques à vérifier
+    pendant l'entretien : niveau d'adéquation, compétences requises par le
+    poste, et compétences détectées du candidat.
     """
     lines: list[str] = []
     lines.append("=== CONSIGNES SPÉCIFIQUES POUR CET ENTRETIEN ===")
 
-    # Niveau d'adéquation
     niveau = candidate_ctx.niveau_adéquation
     lines.append(
         f"Niveau d'adéquation du candidat avec le poste : {niveau} "
@@ -255,13 +228,11 @@ def _build_verification_points(
             "Pose des questions ouvertes pour découvrir son potentiel."
         )
 
-    # Compétences à valider : d'abord celles exigées par la fiche de poste,
-    # puis celles du CV (toujours recoupées avec les exigences du poste).
     jd_skills: list[str] = []
     if job_description and job_description.strip():
         try:
-            from app.agents.matching_agent import _extract_skills_from_jd_text
-            jd_skills = _extract_skills_from_jd_text(job_description) or []
+            from app.agents.matching_agent import extract_skills_from_jd_text
+            jd_skills = extract_skills_from_jd_text(job_description) or []
         except Exception:
             jd_skills = []
 
@@ -295,18 +266,11 @@ def _build_verification_points(
 
 class RecruteurAgent(Agent):
     """
-    Agent LiveKit : porte la "personnalité" (instructions system prompt).
+    Agent LiveKit portant la personnalité "Professeur Penpen".
 
-    STT/LLM/TTS + tour de parole sont gérés dans entrypoints/worker.py
-    via AgentSession.
-
-    Permet la mise à jour dynamique des instructions via `update_instructions()`
-    pour injecter le contexte RAG une fois chargé en arrière-plan.
-
-    Paramètres :
-    - chat_ctx : contexte RAG statique (CV + JD depuis fichiers)
-    - interview_memory : historique Redis (optionnel)
-    - candidate_ctx : contexte dynamique candidat (MongoDB + ChromaDB, optionnel)
+    STT/LLM/TTS et tour de parole sont gérés dans entrypoints/worker/__main__.py
+    via AgentSession. ``refresh_context`` permet de propager le contexte RAG au
+    LLM une fois chargé en arrière-plan.
     """
 
     def __init__(
@@ -328,14 +292,12 @@ class RecruteurAgent(Agent):
         interview_memory: InterviewMemoryData | None = None,
         candidate_ctx: CandidateDynamicContext | None = None,
     ) -> None:
-        """Met à jour le contexte système de l'agent (RAG, candidat, historique).
+        """
+        Met à jour le contexte système de l'agent (RAG, candidat, historique).
 
-        Utilise `update_instructions()` du SDK LiveKit afin de propager les
-        nouvelles instructions au LLM (messages système du chat context),
-        même lorsque l'agent est déjà démarré via AgentSession. Une simple
-        affectation de `self._instructions` ne suffit pas : le LLM continue
-        d'utiliser l'ancien prompt (sans le contexte RAG / candidat) et peut
-        donc s'inventer une autre identité.
+        Utilise ``update_instructions()`` du SDK LiveKit afin de propager les
+        nouvelles instructions au LLM même lorsque l'agent est déjà démarré :
+        une simple affectation de ``self._instructions`` ne suffirait pas.
         """
         new_instructions = make_system_prompt(
             chat_ctx=chat_ctx,

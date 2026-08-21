@@ -1,8 +1,8 @@
 """
 Scan automatique des fichiers CV et fiches de poste au démarrage du serveur.
 
-Parcourt data/cvs/ et data/job_description/ pour détecter les fichiers
-disponibles sans upload manuel.
+Parcourt ``data/cvs/`` et ``data/job_description/`` pour détecter les
+fichiers disponibles sans upload manuel.
 """
 
 from __future__ import annotations
@@ -20,32 +20,42 @@ _BASE_DIR = Path(__file__).resolve().parent.parent.parent  # Racine du projet
 @dataclass
 class AutoScanResult:
     """Résultat du scan automatique des dossiers data/."""
+
     cv_files: List[Path] = field(default_factory=list)
     job_description_files: List[Path] = field(default_factory=list)
 
     @property
     def cv_count(self) -> int:
+        """Nombre de CVs détectés."""
         return len(self.cv_files)
 
     @property
     def jd_count(self) -> int:
+        """Nombre de fiches de poste détectées."""
         return len(self.job_description_files)
 
     @property
     def cv_names(self) -> List[str]:
+        """Noms des fichiers CV détectés."""
         return [p.name for p in self.cv_files]
 
     @property
     def jd_names(self) -> List[str]:
+        """Noms des fichiers de poste détectés."""
         return [p.name for p in self.job_description_files]
 
 
-# Cache du dernier scan (rafraîchi au startup et à la demande)
+# Cache du dernier scan (rafraîchi au startup et à la demande).
 _last_scan: Optional[AutoScanResult] = None
 
 
 def _list_files(directory: str, extensions: set[str]) -> List[Path]:
-    """Liste les fichiers d'un dossier correspondant aux extensions données."""
+    """
+    Liste les fichiers d'un dossier correspondant aux extensions données.
+
+    Returns:
+        Liste triée des chemins trouvés, vide si le dossier est absent.
+    """
     scan_dir = _BASE_DIR / directory
     if not scan_dir.exists() or not scan_dir.is_dir():
         logger.debug("Dossier introuvable : %s", scan_dir)
@@ -66,8 +76,8 @@ def scan_data_directories() -> AutoScanResult:
     """
     Parcourt data/cvs/ et data/job_description/ et retourne les fichiers trouvés.
 
-    CV   → extensions .pdf, .txt
-    JD   → extensions .txt, .pdf, .md
+    CV → extensions .pdf, .txt
+    JD → extensions .txt, .pdf, .md
     """
     global _last_scan
 

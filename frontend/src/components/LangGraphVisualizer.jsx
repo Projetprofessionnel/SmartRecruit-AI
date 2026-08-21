@@ -4,9 +4,9 @@ import finMp3 from "../assets/fin.mp3";
 const API_BASE = "http://localhost:8081";
 
 const NODES = [
-  { id: "node_sourcing", label: "Sourcing" },
-  { id: "node_matching", label: "Matching" },
-  { id: "node_prepare_interview", label: "Salon Vidéo" },
+  { id: "node_sourcing", label: "Analyse des CV" },
+  { id: "node_matching", label: "Sélection des profils" },
+  { id: "node_prepare_interview", label: "Entretien vidéo" },
   { id: "node_evaluation", label: "Évaluation" },
 ];
 
@@ -72,14 +72,14 @@ function getLineClass(status) {
 }
 
 // ─────────────────────────────────────────────────────────────────────
-// Terminal de logs : "l'évaluation d'un entretien terminé doit se voir
-// dans le terminal". Le flux SSE ne couvre que la phase batch (sourcing →
-// matching → salons). Les entretiens et leurs évaluations ont lieu PLUS
-// TARD, donc ce composant interroge GET /candidats + GET /system/status
-// en arrière-plan pour détecter :
-//   - INTERVIEW_COMPLETED → log "Entretien terminé pour X"
-//   - EVALUATED           → log le rapport complet (moyennes + décision)
-//   - all_evaluated       → carte "Évaluation" verte (comme les autres)
+// Journal d'activité : "l'évaluation d'un entretien terminé doit se voir
+// dans le journal". Le flux de suivi ne couvre que la phase de traitement
+// (analyse des CV → sélection → entretiens). Les entretiens et leurs
+// évaluations ont lieu PLUS TARD, donc ce composant interroge les
+// candidats et l'état du système en arrière-plan pour détecter :
+//   - entretien terminé → message "Entretien terminé pour X"
+//   - évaluation faite  → message avec le rapport (moyennes + décision)
+//   - tout est évalué   → carte "Évaluation" au vert (comme les autres)
 // ─────────────────────────────────────────────────────────────────────
 
 function getDecisionLabel(candidate) {
@@ -134,7 +134,7 @@ export default function LangGraphVisualizer() {
     window.dispatchEvent(new CustomEvent("pipeline:complete"));
   }, []);
 
-  // ── Poll des évaluations (entretiens terminés → logs + carte verte) ──
+  // ── Vérification des évaluations (entretiens terminés → messages + carte verte) ──
   const stopEvaluationPolling = useCallback(() => {
     if (evalPollTimerRef.current) {
       clearInterval(evalPollTimerRef.current);
@@ -174,7 +174,7 @@ export default function LangGraphVisualizer() {
       const status = await statusRes.json();
       if (!Array.isArray(candidates)) return;
 
-      // Détecte les entretiens terminés → log + statut "en cours" d'évaluation
+      // Détecte les entretiens terminés → message + statut "en cours" d'évaluation
       const completed = candidates.filter(
         (c) => c.decision_status === "INTERVIEW_COMPLETED"
       );
@@ -188,7 +188,7 @@ export default function LangGraphVisualizer() {
         }
       }
 
-      // Détecte les NOUVELLES évaluations → log du rapport dans le terminal
+      // Détecte les NOUVELLES évaluations → message avec le rapport dans le journal
       const evaluated = candidates.filter(
         (c) => c.decision_status === "EVALUATED"
       );
@@ -206,7 +206,7 @@ export default function LangGraphVisualizer() {
             const s = c.evaluation_scores;
             const fmt = (v) => (typeof v === "number" ? v.toFixed(1) : "N/A");
             addLog(
-              `   Scores → Pertinence ${fmt(s.score_pertinence)} · Clarté ${fmt(s.score_clarte)} · Cohérence ${fmt(s.score_coherence)} · Technique ${fmt(s.score_maitrise_technique)} · Soft skills ${fmt(s.score_soft_skills)} · Argumentation ${fmt(s.score_argumentation)}`,
+              `   Notes → Pertinence ${fmt(s.score_pertinence)} · Clarté ${fmt(s.score_clarte)} · Cohérence ${fmt(s.score_coherence)} · Connaissances techniques ${fmt(s.score_maitrise_technique)} · Savoir-être ${fmt(s.score_soft_skills)} · Argumentation ${fmt(s.score_argumentation)}`,
               "info"
             );
           }
@@ -215,7 +215,7 @@ export default function LangGraphVisualizer() {
       }
 
       // Tous les entretiens sont évalués → carte "Évaluation" au vert.
-      // C'est AUSSI le moment précis où le dernier agent (évaluation) s'arrête
+      // C'est AUSSI le moment précis où la dernière étape se termine
       // et où le rapport final est généré : on joue fin.mp3.
       if (status.all_evaluated) {
         setNodeStatus((prev) => ({ ...prev, node_evaluation: "completed" }));
@@ -228,12 +228,12 @@ export default function LangGraphVisualizer() {
         finishPipeline();
       } else if (status.evaluated_count > 0) {
         addLog(
-          `⏳ Progression évaluations : ${status.evaluated_count}/${status.total_shortlisted} candidat(s) évalué(s)`,
+          `⏳ Progression des évaluations : ${status.evaluated_count}/${status.total_shortlisted} candidat(s) évalué(s)`,
           "info"
         );
       }
     } catch {
-      // Silencieux : le polling retentera
+      // Silencieux : la vérification retentera
     }
   }, [addLog, finishPipeline, playFinSound, stopEvaluationPolling]);
 
@@ -245,12 +245,12 @@ export default function LangGraphVisualizer() {
     evalPollTimerRef.current = setInterval(pollEvaluations, 7000);
   }, [pollEvaluations, stopEvaluationPolling]);
 
-  // ── Handler des events SSE (pipeline batch) ─────────────────────────
+  // ── Gestion des événements du flux de suivi (traitement des CV) ─────
   const handleSSEEvent = useCallback(
     (event, data) => {
       switch (event) {
         case "start":
-          addLog(`Pipeline démarré — ${data.total_cvs} CV(s) à traiter`, "system");
+          addLog(`Recrutement démarré — ${data.total_cvs} CV(s) à traiter`, "system");
           addLog(`Fiche de poste: ${data.job_description}`, "info");
           setNodeStatus({
             node_sourcing: "runningBlue",
@@ -267,36 +267,36 @@ export default function LangGraphVisualizer() {
               setNodeStatus((prev) => ({ ...prev, node_sourcing: "running" }));
               sourcingTimerRef.current = null;
             }, 800);
-            addLog(`Sourcing: ${data.cv} (${data.index}/${data.total})`, "info");
+            addLog(`Analyse du CV : ${data.cv} (${data.index}/${data.total})`, "info");
           } else if (data.status === "completed") {
             if (sourcingTimerRef.current) {
               clearTimeout(sourcingTimerRef.current);
               sourcingTimerRef.current = null;
             }
             setNodeStatus((prev) => ({ ...prev, node_sourcing: "completed" }));
-            addLog(`✅ ${data.nom} sourcé`, "success");
+            addLog(`✅ CV de ${data.nom} analysé`, "success");
           } else if (data.status === "error") {
             if (sourcingTimerRef.current) {
               clearTimeout(sourcingTimerRef.current);
               sourcingTimerRef.current = null;
             }
             setNodeStatus((prev) => ({ ...prev, node_sourcing: "error" }));
-            addLog(`❌ ${data.cv}: ${data.error}`, "error");
+            addLog("❌ Impossible de lire ce CV. Vérifiez que le document est valide.", "error");
           }
           break;
 
         case "node_matching":
           if (data.status === "running") {
             if (data.phase === "matching_global") {
-              addLog(`Matching global : ${data.total} candidat(s)...`, "info");
+              addLog(`Sélection des candidats : ${data.total} profil(s) en cours...`, "info");
             }
             setNodeStatus((prev) => ({ ...prev, node_matching: "running" }));
           } else if (data.status === "shortlisted") {
             setNodeStatus((prev) => ({ ...prev, node_matching: "completed" }));
-            addLog(`✅ ${data.nom} — Score: ${(data.matching_score * 100).toFixed(1)}% (vec=${(data.score_vectoriel*100).toFixed(0)}%, skills=${(data.score_skills*100).toFixed(0)}%)`, "success");
+            addLog(`✅ ${data.nom} — Score de compatibilité: ${(data.matching_score * 100).toFixed(1)}%`, "success");
             window.dispatchEvent(new CustomEvent("candidate:update", { detail: { ...data, decision_status: "READY_FOR_INTERVIEW" } }));
           } else if (data.status === "rejected") {
-            addLog(`❌ ${data.nom} — Score: ${(data.matching_score * 100).toFixed(1)}%`, "error");
+            addLog(`❌ ${data.nom} — Score de compatibilité: ${(data.matching_score * 100).toFixed(1)}%`, "error");
             window.dispatchEvent(new CustomEvent("candidate:update", { detail: { ...data, decision_status: "REJECTED_LOW_SCORE" } }));
           }
           break;
@@ -304,27 +304,27 @@ export default function LangGraphVisualizer() {
         case "node_prepare_interview":
           if (data.status === "running") {
             setNodeStatus((prev) => ({ ...prev, node_prepare_interview: "running" }));
-            addLog(`Préparation salon pour ${data.nom || data.candidat_id?.slice(0, 8) || ""}...`, "info");
+            addLog("Préparation de l'entretien vidéo...", "info");
           } else if (data.status === "completed") {
             setNodeStatus((prev) => ({ ...prev, node_prepare_interview: "completed" }));
-            addLog(`🎥 Salon prêt pour ${data.nom || data.candidat_id?.slice(0, 8) || ""}`, "success");
+            addLog(`🎥 Entretien prêt pour ${data.nom || "le candidat"}`, "success");
             window.dispatchEvent(new CustomEvent("candidate:update", { detail: data }));
           } else if (data.status === "error") {
-            addLog(`Erreur salon: ${data.error}`, "error");
+            addLog("Erreur lors de la préparation de l'entretien. Veuillez réessayer.", "error");
           }
           break;
 
         case "awaiting_interviews":
-          addLog(`⏳ ${data.total_shortlisted} candidat(s) shortlisté(s) en attente d'entretien avec Professeur Penpen`, "warn");
-          // Le terminal reste vivant : on surveille les évaluations futures
+          addLog(`⏳ ${data.total_shortlisted} candidat(s) retenu(s) en attente d'entretien avec Professeur Penpen`, "warn");
+          // Le journal reste vivant : on surveille les évaluations futures
           startEvaluationPolling();
           break;
 
         case "complete":
           if (data.total_sourced > 0) {
-            addLog(`Pipeline batch terminé : ${data.total_sourced} sourcés, ${data.total_shortlisted} shortlistés`, "system");
+            addLog(`Phase de traitement terminée : ${data.total_sourced} CV analysés, ${data.total_shortlisted} candidats retenus`, "system");
             if (data.total_shortlisted > 0) {
-              addLog("Pipeline global toujours actif — en attente des entretiens", "warn");
+              addLog("Le recrutement continue — en attente des entretiens", "warn");
             }
           }
           if (data.total_shortlisted > 0) {
@@ -336,12 +336,12 @@ export default function LangGraphVisualizer() {
           break;
 
         case "interrupt":
-          addLog(`Pipeline interrompu`, "warn");
+          addLog(`Recrutement interrompu`, "warn");
           finishPipeline();
           break;
 
         case "error":
-          addLog(`Erreur: ${data.error || data.status}`, "error");
+          addLog("Une erreur est survenue pendant le recrutement. Veuillez réessayer.", "error");
           finishPipeline();
           break;
       }
@@ -360,7 +360,7 @@ export default function LangGraphVisualizer() {
     loggedEvaluatedRef.current.clear();
     finSoundPlayedRef.current = false;
     setPipelineActive(true);
-    addLog("Connexion au pipeline SSE...", "system");
+    addLog("Démarrage du recrutement automatique...", "system");
 
     try {
       const response = await fetch(`${API_BASE}/orchestrator/run-stream`, {
@@ -370,14 +370,13 @@ export default function LangGraphVisualizer() {
       });
 
       if (!response.ok) {
-        const errData = await response.json().catch(() => ({}));
-        addLog(`Erreur: ${errData.detail || `HTTP ${response.status}`}`, "error");
+        addLog("Impossible de démarrer le recrutement. Vérifiez que le service est bien lancé.", "error");
         finishPipeline();
         return;
       }
 
       setIsConnected(true);
-      addLog("Connecté au flux SSE", "system");
+      addLog("Connecté au service de suivi", "system");
 
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -420,14 +419,14 @@ export default function LangGraphVisualizer() {
       if (err.name === "AbortError") {
         addLog("Connexion interrompue", "system");
       } else {
-        addLog(`Erreur de connexion: ${err.message}`, "error");
+        addLog("Erreur de connexion. Vérifiez que le service est bien lancé.", "error");
       }
     } finally {
       setIsConnected(false);
       setPipelineActive(false);
-      // Le polling des évaluations est volontairement NON stoppé ici :
-      // les entretiens ont lieu après la fermeture du flux SSE. Il sera
-      // arrêté par stopEvaluationPolling() quand all_evaluated=true.
+      // La vérification des évaluations est volontairement NON stoppée ici :
+      // les entretiens ont lieu après la fermeture du flux de suivi. Elle
+      // sera arrêtée par stopEvaluationPolling() quand tout est évalué.
       window.dispatchEvent(new CustomEvent("pipeline:complete"));
     }
   }, [addLog, handleSSEEvent, finishPipeline]);
@@ -442,7 +441,7 @@ export default function LangGraphVisualizer() {
       setIsConnected(false);
       setPipelineActive(false);
       stopEvaluationPolling();
-      addLog("Pipeline interrompu par l'utilisateur", "warn");
+      addLog("Recrutement arrêté par vos soins", "warn");
     };
     window.addEventListener("pipeline:launch", onLaunch);
     window.addEventListener("pipeline:interrupt", onInterrupt);
@@ -478,18 +477,18 @@ export default function LangGraphVisualizer() {
             <i className="fas fa-arrows-alt-v text-amber-600 text-sm" />
           </div>
           <h2 className="text-lg font-bold text-gray-900 tracking-tight">
-            Suivi du Flux en Temps Réel
+            Suivi du Recrutement en Temps Réel
           </h2>
         </div>
         {isConnected && (
           <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-full border border-emerald-200">
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-            SSE Connecté
+            Connecté
           </span>
         )}
       </div>
 
-      {/* ── Stepper vertical animé ─────────────────────────────────── */}
+      {/* ── Étapes animées ─────────────────────────────────────────── */}
       <div className="flex flex-col mb-6">
         {NODES.map((node, index) => {
           const status = nodeStatus[node.id] || "waiting";
@@ -539,23 +538,23 @@ export default function LangGraphVisualizer() {
         })}
       </div>
 
-      {/* ── Terminal de logs ───────────────────────────────────────── */}
+      {/* ── Journal d'activité ─────────────────────────────────────── */}
       <div className="bg-gray-50 rounded-lg border border-gray-200 overflow-hidden">
         <div className="flex items-center gap-2 px-4 py-2.5 border-b border-gray-200 bg-white">
           <i className="fas fa-terminal text-gray-400 text-xs" />
           <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">
-            Terminal de logs
+            Journal d'activité
           </span>
           {(pipelineActive || evaluationActive) && (
             <span className="ml-auto flex items-center gap-1.5 text-xs font-semibold text-emerald-600">
               <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              Live
+              Activité en cours
             </span>
           )}
         </div>
         <div className="h-48 overflow-y-auto p-3 font-mono text-xs space-y-1">
           {logs.length === 0 && (
-            <p className="text-gray-400 italic">En attente des logs du pipeline...</p>
+            <p className="text-gray-400 italic">En attente des prochaines étapes...</p>
           )}
           {logs.map((log, i) => (
             <div

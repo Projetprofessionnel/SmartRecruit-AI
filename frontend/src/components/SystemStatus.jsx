@@ -2,24 +2,54 @@ import { useState, useEffect, useCallback } from "react";
 
 const API_BASE = "http://localhost:8081";
 
-function StatusBadge({ connected, label, icon, colorOn }) {
-  const classes = {
-    mongodb: { onIcon: "text-orange-500", onDot: "text-orange-500", onText: "text-orange-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" },
-    redis: { onIcon: "text-red-500", onDot: "text-red-500", onText: "text-red-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" },
-    chromadb: { onIcon: "text-purple-500", onDot: "text-purple-500", onText: "text-purple-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" },
-    livekit: { onIcon: "text-blue-500", onDot: "text-blue-500", onText: "text-blue-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" },
+// Les libellés affichés utilisent des termes simples : les noms techniques
+// internes (MongoDB, Redis, ChromaDB, LiveKit...) restent cachés.
+const SERVICE_LABELS = {
+  mongodb: {
+    label: "Base de données",
+    icon: "database",
+    colorOn: "orange",
+  },
+  redis: {
+    label: "Mémoire de travail",
+    icon: "database",
+    colorOn: "red",
+  },
+  chromadb: {
+    label: "Recherche de CV",
+    icon: "database",
+    colorOn: "purple",
+  },
+  livekit: {
+    label: "Visioconférence",
+    icon: "cloud",
+    colorOn: "blue",
+  },
+};
+
+function StatusBadge({ connected, service }) {
+  const s = SERVICE_LABELS[service] || {
+    label: service,
+    icon: "database",
+    colorOn: null,
   };
-  const c = classes[colorOn] || { onIcon: "text-emerald-500", onDot: "text-emerald-500", onText: "text-emerald-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" };
+  const classes = {
+    orange: { onIcon: "text-orange-500", onDot: "text-orange-500", onText: "text-orange-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" },
+    red: { onIcon: "text-red-500", onDot: "text-red-500", onText: "text-red-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" },
+    purple: { onIcon: "text-purple-500", onDot: "text-purple-500", onText: "text-purple-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" },
+    blue: { onIcon: "text-blue-500", onDot: "text-blue-500", onText: "text-blue-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" },
+  };
+  const c = classes[s.colorOn] || { onIcon: "text-emerald-500", onDot: "text-emerald-500", onText: "text-emerald-600", offIcon: "text-gray-400", offDot: "text-gray-400", offText: "text-gray-500" };
   return (
     <div className="bg-gray-50 rounded-lg p-4 border border-gray-100">
       <div className="flex items-center gap-2 mb-2">
-        <i className={`fas fa-${icon} text-sm ${connected ? c.onIcon : c.offIcon}`} />
-        <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">{label}</span>
+        <i className={`fas fa-${s.icon} text-sm ${connected ? c.onIcon : c.offIcon}`} />
+        <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">{s.label}</span>
       </div>
       <div className="flex items-center gap-2">
         <i className={`fas fa-circle text-[8px] ${connected ? c.onDot : c.offDot}`} />
         <span className={`text-sm font-semibold ${connected ? c.onText : c.offText}`}>
-          {connected ? "Connecté" : "Déconnecté"}
+          {connected ? "Disponible" : "Indisponible"}
         </span>
       </div>
     </div>
@@ -32,7 +62,7 @@ export default function SystemStatus() {
   const [pipelineRunning, setPipelineRunning] = useState(false);
   const [error, setError] = useState(null);
 
-  // Fonction pour charger le statut depuis l'API
+  // Fonction pour charger l'état du système
   const fetchStatus = useCallback(async () => {
     try {
       const res = await fetch(`${API_BASE}/system/status`);
@@ -89,10 +119,8 @@ export default function SystemStatus() {
     };
   }, []);
 
-  // Polling du statut serveur : le pipeline reste "actif" tant qu'il reste
-  // des candidats shortlistés en attente d'entretien ou dont l'évaluation
-  // n'est pas terminée. Le bouton "Pipeline en cours" reste donc cohérent
-  // même après la clôture du flux SSE.
+  // Mise à jour automatique : le recrutement reste "en cours" tant qu'il
+  // reste des candidats retenus en attente d'entretien ou d'évaluation.
   useEffect(() => {
     let cancelled = false;
 
@@ -106,7 +134,7 @@ export default function SystemStatus() {
           setStatus((prev) => (prev ? { ...prev, ...data } : data));
         }
       } catch {
-        // Silencieux : le polling retentera
+        // Silencieux : la vérification retentera
       }
     };
 
@@ -122,13 +150,13 @@ export default function SystemStatus() {
       <div className="bg-white rounded-xl p-6 border border-gray-200 shadow-sm">
         <div className="flex items-center justify-center h-32 gap-3">
           <i className="fas fa-spinner fa-spin text-gray-400" />
-          <span className="text-gray-500">Chargement du statut...</span>
+          <span className="text-gray-500">Chargement...</span>
         </div>
         {error && (
           <div className="mt-4 bg-red-50 border border-red-200 rounded-lg p-3 flex items-start gap-2">
             <i className="fas fa-exclamation-triangle text-red-500 mt-0.5" />
             <div className="flex-1">
-              <p className="text-sm font-bold text-red-700">API inaccessible</p>
+              <p className="text-sm font-bold text-red-700">Application inaccessible</p>
               <p className="text-xs text-red-600 mt-1">{error}</p>
               <button
                 onClick={handleRefresh}
@@ -150,7 +178,7 @@ export default function SystemStatus() {
           <div className="w-9 h-9 rounded-lg bg-emerald-50 flex items-center justify-center">
             <i className="fas fa-sliders-h text-emerald-600 text-sm" />
           </div>
-          <h2 className="text-xl font-bold text-gray-900 tracking-tight">INTERFACE DE CONTROLE DES OPERATIONS</h2>
+          <h2 className="text-xl font-bold text-gray-900 tracking-tight">TABLEAU DE BORD DE RECRUTEMENT</h2>
         </div>
         <button
           type="button"
@@ -167,7 +195,7 @@ export default function SystemStatus() {
         <div className="mb-6 flex items-center gap-3 bg-red-50 rounded-lg px-4 py-3 border border-red-100">
           <i className="fas fa-exclamation-triangle text-red-500" />
           <span className="text-sm font-bold text-red-700">
-            {error === "TypeError: Failed to fetch" ? "API inaccessible — vérifiez que le backend est lancé (port 8081)" : error}
+            {error === "TypeError: Failed to fetch" ? "Application inaccessible — vérifiez que le service est démarré" : error}
           </span>
         </div>
       )}
@@ -177,7 +205,7 @@ export default function SystemStatus() {
           <div className="mb-6 flex items-center gap-3 bg-gray-50 rounded-lg px-4 py-3 border border-gray-100">
             <i className={`fas fa-${status.status === "ready" ? "check-circle text-emerald-500" : "exclamation-triangle text-amber-500"}`} />
             <span className={`text-sm font-bold ${status.status === "ready" ? "text-emerald-700" : "text-amber-700"}`}>
-              {status.status === "ready" ? "Tous les services sont opérationnels" : "Certains services sont indisponibles"}
+              {status.status === "ready" ? "Tout est prêt, vous pouvez lancer un recrutement" : "Certains services sont indisponibles"}
             </span>
           </div>
 
@@ -185,48 +213,48 @@ export default function SystemStatus() {
             <div className="bg-gray-50 rounded-lg p-4 border border-gray-100">
               <div className="flex items-center gap-2 mb-2">
                 <i className="fas fa-file-alt text-emerald-500 text-sm" />
-                <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">CVs détectés</span>
+                <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">CV trouvés</span>
               </div>
               <p className="text-3xl font-black text-gray-900">{status.cv_count ?? 0}</p>
-              <p className="text-xs text-gray-400 mt-0.5">document(s) trouvé(s)</p>
+              <p className="text-xs text-gray-400 mt-0.5">candidature(s) disponible(s)</p>
             </div>
             <div className="bg-gray-50 rounded-lg p-4 border border-gray-100">
               <div className="flex items-center gap-2 mb-2">
                 <i className="fas fa-briefcase text-violet-500 text-sm" />
-                <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">Fiche de poste</span>
+                <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">Offre à pourvoir</span>
               </div>
               {status.jd_count > 0 ? (
-                <><p className="text-3xl font-black text-gray-900">{status.jd_count}</p><p className="text-xs text-gray-400 mt-0.5">fiche(s) trouvée(s)</p></>
+                <><p className="text-3xl font-black text-gray-900">{status.jd_count}</p><p className="text-xs text-gray-400 mt-0.5">fiche(s) de poste trouvée(s)</p></>
               ) : (
-                <><p className="text-3xl font-black text-gray-300">0</p><p className="text-xs text-gray-400 mt-0.5">Aucune fiche détectée</p></>
+                <><p className="text-3xl font-black text-gray-300">0</p><p className="text-xs text-gray-400 mt-0.5">Aucune offre détectée</p></>
               )}
             </div>
             <div className="bg-gray-50 rounded-lg p-4 border border-gray-100">
               <div className="flex items-center gap-2 mb-2">
                 <i className="fas fa-microchip text-blue-500 text-sm" />
-                <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">Workers IA</span>
+                <span className="text-[11px] font-bold text-gray-500 uppercase tracking-widest">Assistants d'entretien</span>
               </div>
               <p className="text-3xl font-black text-gray-900">{status.workers_registered ?? 0}</p>
-              <p className="text-xs text-gray-400 mt-0.5">agent(s) LiveKit</p>
+              <p className="text-xs text-gray-400 mt-0.5">agent(s) prêt(s) à conduire les entretiens</p>
             </div>
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 mb-6">
-            <StatusBadge connected={status.mongodb_connected} label="MongoDB" icon="database" colorOn="orange" />
-            <StatusBadge connected={status.redis_connected} label="Redis" icon="database" colorOn="red" />
-            <StatusBadge connected={status.chromadb_connected} label="ChromaDB" icon="database" colorOn="purple" />
-            <StatusBadge connected={status.livekit_connected} label="LiveKit Cloud" icon="cloud" colorOn="blue" />
+            <StatusBadge connected={status.mongodb_connected} service="mongodb" />
+            <StatusBadge connected={status.redis_connected} service="redis" />
+            <StatusBadge connected={status.chromadb_connected} service="chromadb" />
+            <StatusBadge connected={status.livekit_connected} service="livekit" />
           </div>
 
           <div className="flex flex-wrap gap-3">
             <button onClick={handleLaunch} disabled={pipelineRunning}
               className={`inline-flex items-center gap-2.5 px-6 py-3 rounded-xl font-bold text-sm tracking-wide transition-all duration-200 ${pipelineRunning ? "bg-gray-200 text-gray-400 cursor-not-allowed" : "bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm hover:shadow-md active:scale-[0.97]"}`}>
               {pipelineRunning ? <i className="fas fa-spinner fa-spin" /> : <i className="fas fa-play" />}
-              {pipelineRunning ? "Pipeline en cours..." : "Lancer le Recrutement Automatique"}
+              {pipelineRunning ? "Recrutement en cours..." : "Lancer le Recrutement Automatique"}
             </button>
             <button onClick={handleInterrupt} disabled={!pipelineRunning}
               className={`inline-flex items-center gap-2.5 px-5 py-3 rounded-xl font-bold text-sm tracking-wide transition-all duration-200 ${pipelineRunning ? "bg-red-50 text-red-600 border border-red-200 hover:bg-red-100 active:scale-[0.97]" : "bg-gray-50 text-gray-400 border border-gray-200 cursor-not-allowed"}`}>
-              <i className="fas fa-stop" /> Interrompre
+              <i className="fas fa-stop" /> Arrêter le recrutement
             </button>
           </div>
         </>

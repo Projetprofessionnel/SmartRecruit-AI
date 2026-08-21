@@ -8,7 +8,6 @@ import logging
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -67,7 +66,11 @@ async def generate_token(
     )
 
     jwt_token = token.to_jwt()
-    logger.info(f"Generated token for participant '{participant_name}' in room '{room_name}'")
+    logger.info(
+        "Generated token for participant '%s' in room '%s'",
+        participant_name,
+        room_name,
+    )
     return {"token": jwt_token, "livekit_url": LIVEKIT_URL}
 
 # --- Static Files Serving ---

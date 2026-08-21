@@ -22,13 +22,13 @@ function HomePage() {
                 SmartRecruit AI
               </h1>
               <p className="text-[11px] text-gray-500 font-medium">
-                Sourcing → Matching → Entretien → Évaluation
+                Analyse des CV → Sélection → Entretien → Évaluation
               </p>
             </div>
             <div className="ml-auto flex items-center gap-2">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 bg-emerald-50 px-3 py-1.5 rounded-full border border-emerald-200">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-                API: localhost:8081
+                Application connectée
               </span>
             </div>
           </div>

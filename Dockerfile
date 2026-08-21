@@ -53,6 +53,7 @@ RUN pip install --upgrade pip && \
         fastapi \
         uvicorn \
         joblib>=1.3.0 \
+        reportlab>=4.0.0 \
     && pip install --no-cache-dir --extra-index-url https://download.pytorch.org/whl/cpu \
         torch>=1.11.0 \
     && pip install --no-cache-dir \

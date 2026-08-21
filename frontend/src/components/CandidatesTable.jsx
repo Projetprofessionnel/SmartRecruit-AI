@@ -3,16 +3,16 @@ import { useState, useEffect } from "react";
 const API_BASE = "http://localhost:8081";
 
 const STATUS_BADGE = {
-  SOURCED: { label: "Source", class: "bg-blue-50 text-blue-700 border-blue-200" },
-  MATCHED: { label: "Matché", class: "bg-cyan-50 text-cyan-700 border-cyan-200" },
-  READY_FOR_INTERVIEW: { label: "Prêt pour entretien", class: "bg-amber-50 text-amber-700 border-amber-200" },
+  SOURCED: { label: "CV analysé", class: "bg-blue-50 text-blue-700 border-blue-200" },
+  MATCHED: { label: "Profil sélectionné", class: "bg-cyan-50 text-cyan-700 border-cyan-200" },
+  READY_FOR_INTERVIEW: { label: "Prêt pour l'entretien", class: "bg-amber-50 text-amber-700 border-amber-200" },
   INTERVIEW_COMPLETED: { label: "Entretien terminé", class: "bg-violet-50 text-violet-700 border-violet-200" },
-  REJECTED_LOW_SCORE: { label: "Rejeté", class: "bg-red-50 text-red-700 border-red-200" },
+  REJECTED_LOW_SCORE: { label: "Non retenu", class: "bg-red-50 text-red-700 border-red-200" },
   EVALUATED: { label: "Évalué", class: "bg-emerald-50 text-emerald-700 border-emerald-200" },
 };
 
-// La recommandation affichée est celle produite par le LLM de synthèse
-// (normalisée côté backend : "A recruter" | "Revoir" | "Rejeter").
+// La recommandation affichée est celle produite par le système
+// (normalisée côté serveur : "A recruter" | "Revoir" | "Rejeter").
 // Le frontend ne recalcule plus la décision depuis les scores : il affiche
 // la décision réelle du système, stockée dans evaluation.decision / candidate.decision.
 function getDecisionBadge(candidate) {
@@ -23,7 +23,7 @@ function getDecisionBadge(candidate) {
   if (/revoir/i.test(decision))
     return { label: "À revoir", class: "bg-amber-50 text-amber-700 border-amber-200" };
   if (/rejet|reject/i.test(decision))
-    return { label: "Rejeté", class: "bg-red-50 text-red-700 border-red-200" };
+    return { label: "Non retenu", class: "bg-red-50 text-red-700 border-red-200" };
 
   // Décision absente ou pas encore évalué
   return { label: "En attente", class: "bg-gray-50 text-gray-500 border-gray-200" };
@@ -38,7 +38,7 @@ function isInterviewOver(candidate) {
   );
 }
 
-// Le rapport (évaluation LLM) n'est téléchargeable qu'une fois l'évaluation
+// Le rapport n'est téléchargeable qu'une fois l'évaluation
 // terminée (EVALUATED + scores disponibles).
 function hasEvaluation(candidate) {
   return candidate.decision_status === "EVALUATED" && !!candidate.evaluation_scores;
@@ -48,9 +48,9 @@ export default function CandidatesTable() {
   const [candidates, setCandidates] = useState([]);
   const [filter, setFilter] = useState("all");
 
-  // Chargement initial + polling des statuts.
-  // Le polling permet de voir en temps réel le passage
-  // "Prêt pour entretien" → "Évalué" après qu'un candidat
+  // Chargement initial + vérification périodique des statuts.
+  // Cela permet de voir en temps réel le passage
+  // "Prêt pour l'entretien" → "Évalué" après qu'un candidat
   // a raccroché l'entretien et que le système a généré le rapport.
   useEffect(() => {
     let cancelled = false;
@@ -63,8 +63,8 @@ export default function CandidatesTable() {
         if (!cancelled && Array.isArray(data)) {
           setCandidates((prev) => {
             if (prev.length === 0) return data;
-            // Fusion : les updates SSE restent prioritaires, mais on réconcilie
-            // avec l'état serveur (statuts EVALUATED, scores, tokens).
+            // Fusion : les mises à jour en direct restent prioritaires, mais on réconcilie
+            // avec l'état du serveur (statuts EVALUATED, scores, tokens).
             const map = new Map(prev.map((c) => [c._id || c.email, c]));
             for (const serverC of data) {
               const key = serverC._id || serverC.email;
@@ -82,7 +82,7 @@ export default function CandidatesTable() {
           });
         }
       } catch {
-        // Silencieux : le polling retentera
+        // Silencieux : la vérification retentera
       }
     };
 
@@ -98,7 +98,7 @@ export default function CandidatesTable() {
     const onCandidateUpdate = (e) => {
       setCandidates((prev) => {
         const updated = e.detail;
-        // Clé primaire : candidat_id. Fallback sur email (pour les events sourcing).
+        // Clé primaire : candidat_id. Repli sur email (pour les événements d'analyse).
         const key = updated.candidat_id || updated.email || updated._id;
         if (!key) {
           return [...prev, updated];
@@ -118,7 +118,7 @@ export default function CandidatesTable() {
     return () => window.removeEventListener("candidate:update", onCandidateUpdate);
   }, []);
 
-  // Le rapport est désormais généré en PDF à la volée par le backend
+  // Le rapport est désormais généré en PDF à la volée par le serveur
   // (GET /candidats/{candidat_id}/pdf-report, application/pdf).
   const handleDownloadReport = (candidatId) => {
     window.open(`${API_BASE}/candidats/${candidatId}/pdf-report`, "_blank");
@@ -142,7 +142,7 @@ export default function CandidatesTable() {
             <i className="fas fa-table text-indigo-600 text-sm" />
           </div>
           <h2 className="text-lg font-bold text-gray-900 tracking-tight">
-            Shortlist & Actions
+            Candidats & Actions
           </h2>
         </div>
         <div className="flex items-center gap-2">
@@ -153,11 +153,11 @@ export default function CandidatesTable() {
             className="bg-gray-50 text-gray-700 text-sm border border-gray-200 rounded-lg px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-300"
           >
             <option value="all">Tous</option>
-            <option value="SOURCED">Source</option>
-            <option value="MATCHED">Matché</option>
+            <option value="SOURCED">CV analysé</option>
+            <option value="MATCHED">Profil sélectionné</option>
             <option value="READY_FOR_INTERVIEW">Prêt entretien</option>
             <option value="INTERVIEW_COMPLETED">Entretien terminé</option>
-            <option value="REJECTED_LOW_SCORE">Rejeté</option>
+            <option value="REJECTED_LOW_SCORE">Non retenu</option>
             <option value="EVALUATED">Évalué</option>
           </select>
         </div>
@@ -170,7 +170,7 @@ export default function CandidatesTable() {
           </div>
           <p className="text-gray-500 font-semibold">Aucun candidat traité pour le moment</p>
           <p className="text-gray-400 text-sm mt-1">
-            Lancez le pipeline de recrutement pour voir les résultats ici
+            Lancez un recrutement automatique pour voir les résultats ici
           </p>
         </div>
       ) : (
@@ -185,7 +185,7 @@ export default function CandidatesTable() {
                   Email
                 </th>
                 <th className="text-left py-3 px-2 text-[11px] font-bold text-gray-500 uppercase tracking-widest">
-                  Score
+                  Compatibilité
                 </th>
                 <th className="text-left py-3 px-2 text-[11px] font-bold text-gray-500 uppercase tracking-widest">
                   Statut
@@ -202,7 +202,7 @@ export default function CandidatesTable() {
               {filteredCandidates.map((candidate) => {
                 const decisionBadge = getDecisionBadge(candidate);
                 const statutBadge = STATUS_BADGE[candidate.decision_status] || {
-                  label: candidate.decision_status,
+                  label: "En cours",
                   class: "bg-gray-50 text-gray-600 border-gray-200",
                 };
                 const scorePct = (candidate.matching_score * 100).toFixed(1);
@@ -261,7 +261,7 @@ export default function CandidatesTable() {
                               ? "bg-gray-100 hover:bg-gray-200 text-gray-700"
                               : "bg-gray-50 text-gray-300 cursor-not-allowed"
                           }`}
-                          title={reportReady ? "Télécharger le rapport d'évaluation LLM" : "Rapport disponible après l'évaluation"}
+                          title={reportReady ? "Télécharger le rapport d'évaluation" : "Le rapport sera disponible après l'évaluation"}
                         >
                           <i className="fas fa-download" />
                           Rapport

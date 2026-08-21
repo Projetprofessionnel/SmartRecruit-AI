@@ -1,18 +1,25 @@
-def build_turn_handling_kwargs() -> dict:
+"""
+Configuration du tour de parole de l'agent LiveKit.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict
+
+
+def build_turn_handling_kwargs() -> Dict[str, Any]:
     """
-    Retourne les kwargs à passer à AgentSession pour la gestion du tour de parole.
+    Retourne les kwargs à passer à ``AgentSession`` pour la gestion du tour
+    de parole.
 
-    Utilise l'API TurnHandlingOptions (TypedDict, v2+) avec les sous-clés
-    endpointing/interruption/preemptive_generation au lieu des paramètres
-    dépréciés (min_endpointing_delay, etc.) qui seront supprimés dans
-    livekit-agents 2.0.
+    Utilise l'API ``TurnHandlingOptions`` (TypedDict, v2+) avec les sous-clés
+    ``endpointing`` / ``interruption`` / ``preemptive_generation`` au lieu des
+    paramètres dépréciés (``min_endpointing_delay``, etc.) qui seront
+    supprimés dans livekit-agents 2.0.
 
-    Pourquoi ces réglages ?
-    - Sur des connexions à latence instable (ex : réseau mobile), les micro-coupures
-      et hésitations peuvent faire croire au système que le candidat a terminé
-      alors qu'il est encore en train de parler.
-    - Objectif : rendre le VAD/endpointing plus "patient" pour éviter de couper
-      la parole, et réduire les faux positifs d'interruption.
+    Ces réglages rendent le VAD/endpointing plus patient afin d'éviter de
+    couper la parole sur des connexions à latence instable (réseau mobile) et
+    de réduire les faux positifs d'interruption.
     """
     return {
         "turn_detection": "vad",
