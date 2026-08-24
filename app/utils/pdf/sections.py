@@ -95,7 +95,7 @@ def build_header(
     ]))
 
     return [
-        Paragraph("SmartRecrut AI — Rapport d'Évaluation", title_style),
+        Paragraph("SmartRecrut AI: Rapport d'Évaluation", title_style),
         Spacer(1, 4),
         meta_table,
         Spacer(1, 10),
