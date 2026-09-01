@@ -30,7 +30,7 @@ def build_turn_handling_kwargs() -> Dict[str, Any]:
             },
             "interruption": {
                 "enabled": True,
-                "min_interruption_duration": 0.8,
+                "min_interruption_duration": 1.3,
                 "resume_false_interruption": True,
             },
             "preemptive_generation": {

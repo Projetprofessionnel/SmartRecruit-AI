@@ -37,7 +37,11 @@ logger = logging.getLogger("SmartRecruitAI")
 
 def prewarm(proc) -> None:
     logger.info("PREWARM: chargement du VAD Silero...")
-    proc.userdata["vad"] = silero.VAD.load()
+    # Seuil d'activation releve pour ignorer les artefacts audio courts
+    # causes par une connexion instable (paquets perdus, gigue) sans
+    # toucher au delai de fin de parole (min_silence_duration reste au
+    # defaut) afin de ne pas changer le temps de reaction de l'agent.
+    proc.userdata["vad"] = silero.VAD.load(activation_threshold=0.6)
     logger.info("PREWARM: VAD charge. Chargements lourds differes a l'entrypoint.")
 
     # Indexation de la base de connaissances RAG (CORRECTIF AUDIT) :
@@ -79,6 +83,23 @@ async def entrypoint(ctx: JobContext) -> None:
     logger.info("Connexion a la salle : %s", ctx.room.name)
     await ctx.connect()
 
+    # ctx.proc.userdata est scope au PROCESS worker (reutilise entre
+    # plusieurs entretiens successifs), pas au job/room courant. On purge
+    # ici les cles propres a une session pour eviter qu'un candidat_id,
+    # un lock Redis ferme ou un contexte d'entretien precedent ne fuite
+    # vers le nouvel entretien (cause d'un agent muet + evaluation non
+    # declenchee au 2e entretien). On conserve "vad" (charge en prewarm).
+    for _stale_key in (
+        "redis_lock_client",
+        "candidat_id",
+        "candidat_nom",
+        "chat_ctx",
+        "candidate_ctx",
+        "interview_memory",
+        "interview_memory_repo",
+    ):
+        ctx.proc.userdata.pop(_stale_key, None)
+
     # Anti-double-agent : Redis lock (non bloquant).
     redis_lock_client = None
     try:
@@ -105,7 +126,7 @@ async def entrypoint(ctx: JobContext) -> None:
     logger.info("LLM instance: %s", type(llm_instance).__name__)
 
     session = AgentSession(
-        vad=ctx.proc.userdata.get("vad") or silero.VAD.load(),
+        vad=ctx.proc.userdata.get("vad") or silero.VAD.load(activation_threshold=0.6),
         stt=build_stt(),
         llm=llm_instance,
         tts=build_tts(),

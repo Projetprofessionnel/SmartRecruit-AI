@@ -41,6 +41,8 @@ def generate_candidate_pdf_report(report_json: dict) -> bytes:
     Returns:
         Les octets du fichier PDF.
     """
+    candidat_nom = str(report_json.get("nom") or "N/A")
+
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,
@@ -49,6 +51,8 @@ def generate_candidate_pdf_report(report_json: dict) -> bytes:
         leftMargin=36,
         topMargin=36,
         bottomMargin=36,
+        title=f"Rapport d'évaluation - {candidat_nom}",
+        author=candidat_nom,
     )
 
     title_style, h2_style, body_style, bold_body = build_styles()
