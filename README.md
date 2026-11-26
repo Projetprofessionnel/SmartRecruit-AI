@@ -1,10 +1,28 @@
-# SmartRecrut AI — Architecture Multi-Agents (LiveKit + LangGraph + MongoDB + Redis + ChromaDB)
+# SmartRecrut AI — Architecture multi-agents (LiveKit + LangGraph + MongoDB + Redis + ChromaDB)
+
+[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
+[![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB.svg)](https://www.python.org/)
+[![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C.svg)](https://langchain-ai.github.io/langgraph/)
+[![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](docker-compose.yml)
 
 ## Résumé
 
 Agent de recrutement IA **100% asynchrone** avec pipeline vocal LiveKit (STT → LLM → TTS), **injection contextuelle dynamique** (MongoDB + ChromaDB → LLM), évaluation automatique des entretiens par **RAG Few-Shot** (base de benchmarks ChromaDB + LLM Gemini), **Pipeline de Sourcing & Matching Sémantique** (OCR Gemini + embeddings ChromaDB), et **Orchestration multi-agents LangGraph** (sourcing → matching → entretien LiveKit → évaluation RAG Few-Shot).
 
 Le pipeline **reste actif tant que tous les candidats shortlistés n'ont pas terminé leur entretien avec l'agent recruteur et n'ont pas été évalués** : dès qu'un candidat raccroche, son statut passe de `READY_FOR_INTERVIEW` à `INTERVIEW_COMPLETED`, puis à `EVALUATED` lorsque le rapport est généré et téléchargeable via le bouton « Rapport » de la shortlist.
+
+## Contribution et sécurité
+
+Les contrôles locaux sont définis dans [`.pre-commit-config.yaml`](.pre-commit-config.yaml). Ils utilisent Gitleaks pour examiner les fichiers indexés avant chaque commit. Après l'installation des dépendances de développement, activez-les avec :
+
+```bash
+pre-commit install
+pre-commit run --all-files
+```
+
+La suite Python se lance avec `pytest`; le frontend React propose `npm run lint` depuis `frontend/`. Les automatisations CI ne sont pas encore configurées dans ce dépôt.
+
+Avant de contribuer, consultez [CONTRIBUTING.md](CONTRIBUTING.md). Pour signaler une vulnérabilité — y compris une instruction malveillante cachée dans un CV ou une fiche de poste — suivez le canal privé décrit dans [SECURITY.md](SECURITY.md), sans créer d'issue publique.
 
 ---
 

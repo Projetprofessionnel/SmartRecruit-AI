@@ -64,7 +64,6 @@ def _extract_cv_via_gemini_structured(pdf_path: Path, max_retries: int = 3) -> O
             contents.append(types.Part.from_bytes(data=img_bytes.getvalue(), mime_type="image/png"))
 
         generate_content_config = types.GenerateContentConfig(
-            response_mime_type="application/json",
             response_schema=CVDataSchema,
             temperature=0.1,
         )
