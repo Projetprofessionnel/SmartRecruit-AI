@@ -24,4 +24,6 @@ spacy>=3.7.0                   # Extraction d'entités (compétences, villes, te
 joblib>=1.3.0                  # Chargement du modèle NLP/ML evaluator_model.pkl
 langgraph>=0.0.20              # Orchestration multi-agents (StateGraph)
 langchain-core>=0.1.0          # Types partagés pour les nœuds LangGraph
-pre-commit>=4.0.0              # Hooks locaux, dont l'analyse Gitleaks des secrets
+pre-commit>=4.0.0,<4.6.1       # Compatible avec Git 2.19 ; hooks locaux et Gitleaks
+pytest>=8.0.0                  # Suite de tests Python
+pytest-asyncio>=0.23.0         # Tests asynchrones FastAPI et services

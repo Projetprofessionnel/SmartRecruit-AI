@@ -1,9 +1,9 @@
 # SmartRecrut AI — Architecture multi-agents (LiveKit + LangGraph + MongoDB + Redis + ChromaDB)
 
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](LICENSE)
-[![Python 3.11](https://img.shields.io/badge/Python-3.11-3776AB.svg)](https://www.python.org/)
-[![LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-1C3C3C.svg)](https://langchain-ai.github.io/langgraph/)
-[![Docker Compose](https://img.shields.io/badge/Docker-Compose-2496ED.svg)](docker-compose.yml)
+[![Licence Apache 2.0](https://img.shields.io/badge/Licence-Apache%202.0-FF6B00?style=for-the-badge&logo=apache&logoColor=white)](LICENSE)
+[![Python 3.11](https://img.shields.io/badge/Python-3.11-FFD43B?style=for-the-badge&logo=python&logoColor=3776AB)](https://www.python.org/)
+[![Orchestration LangGraph](https://img.shields.io/badge/Orchestration-LangGraph-8B5CF6?style=for-the-badge&logo=langchain&logoColor=white)](https://langchain-ai.github.io/langgraph/)
+[![Docker Compose](https://img.shields.io/badge/Docker-Compose-00B8D9?style=for-the-badge&logo=docker&logoColor=white)](docker-compose.yml)
 
 ## Résumé
 
@@ -20,7 +20,7 @@ pre-commit install
 pre-commit run --all-files
 ```
 
-La suite Python se lance avec `pytest`; le frontend React propose `npm run lint` depuis `frontend/`. Les automatisations CI ne sont pas encore configurées dans ce dépôt.
+La suite Python se lance avec `pytest`; le frontend React propose `npm run lint` depuis `frontend/`. Le workflow GitHub Actions exécute Gitleaks, les tests Python, le lint et le build du frontend à chaque pull request et push vers `main`.
 
 Avant de contribuer, consultez [CONTRIBUTING.md](CONTRIBUTING.md). Pour signaler une vulnérabilité — y compris une instruction malveillante cachée dans un CV ou une fiche de poste — suivez le canal privé décrit dans [SECURITY.md](SECURITY.md), sans créer d'issue publique.
 
@@ -938,6 +938,12 @@ Au démarrage du serveur, le système scanne automatiquement les dossiers `data/
 
 Les résultats sont mis en cache et accessibles via `GET /system/status`.
 Un endpoint `POST /system/refresh-scan` permet de forcer un nouveau scan à la demande.
+
+### Préparer un jeu de données local
+
+Avant d'exécuter le pipeline de sourcing, déposez vos CV PDF ou TXT dans `data/cvs/` et une fiche de poste dans `data/job_description/`. Pour évaluer utilement le classement, utilisez au moins 10 CV locaux incluant des profils proches et éloignés du poste. Assurez-vous d'avoir l'autorisation de traiter ces documents et ne les ajoutez jamais à Git.
+
+Le dépôt fournit trois CV fictifs et `00_example_data_scientist.md`, une fiche de poste fictive choisie en premier par le scan alphabétique. Elle permet de tester le matching : le profil Amina doit être fortement aligné, Lucas partiellement aligné et Samira moins directement alignée. Remplacez ou supprimez ces fichiers pour une utilisation réelle.
 
 ---
 
