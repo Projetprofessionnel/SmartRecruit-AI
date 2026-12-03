@@ -1,4 +1,4 @@
-# SmartRecrut AI — Architecture multi-agents (LiveKit + LangGraph + MongoDB + Redis + ChromaDB)
+# SmartRecrut AI: Architecture multi-agents (LiveKit + LangGraph + MongoDB + Redis + ChromaDB)
 
 [![Licence Apache 2.0](https://img.shields.io/badge/Licence-Apache%202.0-FF6B00?style=for-the-badge&logo=apache&logoColor=white)](LICENSE)
 [![Python 3.11](https://img.shields.io/badge/Python-3.11-FFD43B?style=for-the-badge&logo=python&logoColor=3776AB)](https://www.python.org/)
